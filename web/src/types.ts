@@ -47,9 +47,33 @@ export interface EmailDraftSummary {
   supplier_email?: string;
   specification_version?: string;
   submission_deadline?: string;
+  quotation_deadline?: string;
+  delivery_date?: string;
+  delivery_address?: string;
   tender_dates?: string[];
   notes?: string[];
   generated_at?: string;
+}
+
+export interface EmailComposerLineItem {
+  id: string;
+  itemNo: string;
+  description: string;
+  reference: string;
+  manufacturer: string;
+  model: string;
+  connectionType: string;
+  pressureRating: string;
+  temperatureRating: string;
+  accessories: string;
+  quantity: string;
+  unit: string;
+}
+
+export interface EmailComposerRequirement {
+  id: string;
+  text: string;
+  checked: boolean;
 }
 
 export interface EmailDraft {
@@ -64,6 +88,12 @@ export interface EmailDraft {
   bcc: string;
   subject: string;
   body: string;
+  template_format?: "formal" | "custom";
+  custom_template?: string;
+  composer_line_items?: EmailComposerLineItem[];
+  composer_requirements?: EmailComposerRequirement[];
+  composer_excluded_supplier_ids?: string[];
+  composer_file_delivery_address?: string;
   available_attachments: EmailAttachmentOption[];
   selected_attachments: string[];
   summary: EmailDraftSummary;
@@ -73,7 +103,15 @@ export interface EmailDraft {
 export type EmailDraftUpdate = Pick<
   EmailDraft,
   "mode" | "to" | "cc" | "bcc" | "subject" | "body" | "selected_attachments"
->;
+> & {
+  summary: EmailDraftSummary;
+  template_format?: EmailDraft["template_format"];
+  custom_template?: string;
+  composer_line_items?: EmailComposerLineItem[];
+  composer_requirements?: EmailComposerRequirement[];
+  composer_excluded_supplier_ids?: string[];
+  composer_file_delivery_address?: string;
+};
 
 /** One shortlisted supplier found via a live, grounded web search. */
 export interface Supplier {
@@ -97,8 +135,166 @@ export interface ProductSuppliers {
 /** How supplier search is run: one batched search for all items, or per item. */
 export type SupplierMode = "all" | "per_item";
 
-/** Which set of curated suppliers to view: just yours, or everyone's. */
-export type SupplierScope = "mine" | "all";
+export interface VSmartSupplierCandidate {
+  company_name: string;
+  website: string;
+  contact: string;
+  email: string;
+  source: string;
+  verification_status: "unverified" | "verified" | "rejected";
+  search_query: string;
+  search_backend: string;
+  discovered_at: string;
+  verified_by?: string;
+  verified_at?: string;
+  review_note?: string;
+}
+
+export interface VSmartQuote {
+  id: string;
+  filename: string;
+  uploaded_at: string;
+  extraction_status: string;
+  extracted_text: string;
+  suggested_fields: Record<string, { value: string; evidence: string; verified: boolean }>;
+  reviewed_fields: Record<string, string | number | boolean | null>;
+  review_status: "needs_review" | "reviewed";
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+}
+
+export interface VSmartDocumentParseResult {
+  files: Array<{
+    filename: string;
+    status: "parsed" | "no_text" | "ocr_required" | "error";
+    extracted_characters: number;
+    message?: string;
+  }>;
+  suggested_inputs: Record<string, string>;
+  conflicts: string[];
+}
+
+export interface VSmartAiAnalysisResult {
+  provider: string;
+  fields: Record<string, {
+    value: string;
+    evidence: string;
+    source_file: string;
+  }>;
+  warnings: string[];
+}
+
+export interface VSmartCatalogDraftRecord {
+  category: string;
+  item_name: string;
+  specifications: Record<string, string>;
+  evidence: Record<string, string>;
+  source_file: string;
+  source_row?: number | null;
+  source_sheet?: string;
+  duplicate_of?: string;
+}
+
+export interface VSmartCatalogRecord extends VSmartCatalogDraftRecord {
+  id: string;
+  source_file_id: string;
+  source_url: string;
+  created_at: string;
+  created_by: string;
+  verification_status: "unverified";
+}
+
+export interface VSmartCatalogMatch {
+  candidate: VSmartCatalogRecord;
+  matched_fields: string[];
+  missing_fields: string[];
+  different_fields: Array<{
+    field: string;
+    requested: string;
+    catalog_value: string;
+  }>;
+  exact_match: boolean;
+  requested_field_count: number;
+}
+
+export interface VSmartComposerHandoff {
+  id: string;
+  itemTag: string;
+  description: string;
+  connectionType: string;
+  pressureRating: string;
+  temperatureRating: string;
+  quantity: string;
+  unit: string;
+}
+
+export interface VSmartBid {
+  vendor: string;
+  currency: string;
+  price: string;
+  lead_weeks: string;
+  technical_score: string;
+  capability_score: string;
+  mandatory_gates: Record<string, "pass" | "fail" | "pending">;
+  evidence_note: string;
+}
+
+export interface VSmartEvaluation {
+  weights: Record<string, number>;
+  ranking: Array<{
+    index: number;
+    vendor: string;
+    eligibility: "eligible" | "non_compliant" | "review_required";
+    currency: string;
+    components: Record<string, number> | null;
+    weighted_score: number | null;
+  }>;
+  bids: Array<{
+    index: number;
+    vendor: string;
+    eligibility: "eligible" | "non_compliant" | "review_required";
+    currency: string;
+    components: Record<string, number> | null;
+    weighted_score: number | null;
+  }>;
+  recommendation: string | null;
+  status: string;
+  warning: string | null;
+  criteria_version: string;
+  calculated_at: string;
+}
+
+export interface VSmartCase {
+  id: string;
+  owner: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  inputs: Record<string, string | boolean>;
+  rfq_text: string;
+  rfq_reviewed: { reviewed: boolean; reviewer?: string; reviewed_at?: string; note?: string };
+  discovery_query: string;
+  suppliers: VSmartSupplierCandidate[];
+  quotes: VSmartQuote[];
+  bids: VSmartBid[];
+  weights: Record<string, number>;
+  evaluation: VSmartEvaluation | null;
+  decision: {
+    outcome: "endorsed" | "not_endorsed" | "deferred";
+    rationale: string;
+    reviewer: string;
+    reviewed_at: string;
+    is_formal_award: false;
+  } | null;
+  audit: Array<{
+    id: string;
+    timestamp: string;
+    actor: string;
+    action: string;
+    detail: string;
+    [key: string]: unknown;
+  }>;
+}
 
 /** A supplier saved in the user-curated master list (independent of any run). */
 export interface SavedSupplier {
@@ -110,7 +306,7 @@ export interface SavedSupplier {
   contact: string;
   source: string;
   notes: string;
-  tags: string;
+  tags: string[];
   owner?: string;
   created_at: string;
   updated_at: string;

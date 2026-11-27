@@ -1,6 +1,34 @@
-import { useState } from "react";
-import { createSupplier, searchSuppliersByName } from "../api";
-import type { Supplier } from "../types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createSupplier, listSuppliers, searchSuppliersByName } from "../api";
+import type { SavedSupplier, Supplier } from "../types";
+
+function HighlightMatch({ text, query }: { text: string; query: string }) {
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) return <>{text}</>;
+  const escapedQuery = trimmedQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = text.split(new RegExp(`(${escapedQuery})`, "ig"));
+  return (
+    <>
+      {parts.map((part, index) =>
+        part.toLowerCase() === trimmedQuery.toLowerCase()
+          ? <mark key={`${part}-${index}`} className="rounded-sm bg-[#9E0000]/70 text-white">{part}</mark>
+          : part,
+      )}
+    </>
+  );
+}
+
+function supplierTags(value: unknown): string[] {
+  const tags = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[;,\n]+/)
+      : [];
+  return tags
+    .filter((tag): tag is string => typeof tag === "string")
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
 
 export default function QuickSupplierSearch({
   onError,
@@ -16,6 +44,56 @@ export default function QuickSupplierSearch({
   const [itemName, setItemName] = useState("");
   const [backend, setBackend] = useState<string | null>(null);
   const [savedKeys, setSavedKeys] = useState<Set<number>>(new Set());
+  const [directorySuppliers, setDirectorySuppliers] = useState<SavedSupplier[]>([]);
+  const [directoryLoading, setDirectoryLoading] = useState(true);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+
+  const suggestions = useMemo(() => {
+    const query = name.trim().toLowerCase();
+    if (!query) return [];
+    return directorySuppliers
+      .filter((supplier) => {
+        const tags = supplierTags(supplier.tags);
+        return [
+          supplier.company_name,
+          supplier.business_scope,
+          supplier.notes,
+          ...tags,
+        ].some((value) => typeof value === "string" && value.toLowerCase().includes(query));
+      })
+      .slice(0, 8);
+  }, [directorySuppliers, name]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setDirectoryLoading(true);
+    listSuppliers()
+      .then((items) => {
+        if (!cancelled) setDirectorySuppliers(items);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) onError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setDirectoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [onError]);
+
+  useEffect(() => {
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (!searchContainerRef.current?.contains(event.target as Node)) {
+        setSuggestionsOpen(false);
+        setActiveSuggestion(-1);
+      }
+    };
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    return () => document.removeEventListener("mousedown", closeOnOutsideClick);
+  }, []);
 
   const run = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -36,7 +114,7 @@ export default function QuickSupplierSearch({
 
   const save = async (idx: number, s: Supplier) => {
     try {
-      await createSupplier({
+      const saved = await createSupplier({
         company_name: s.company_name ?? "",
         business_scope: description.trim(),
         website: s.website ?? "",
@@ -44,8 +122,9 @@ export default function QuickSupplierSearch({
         contact: s.contact ?? "",
         source: s.source ?? "",
         notes: itemName ? `found for ${itemName}` : "",
-        tags: "",
+        tags: [],
       });
+      setDirectorySuppliers((current) => [saved, ...current.filter((item) => item.id !== saved.id)]);
       setSavedKeys((prev) => new Set(prev).add(idx));
       onSaved?.();
     } catch (err) {
@@ -57,13 +136,105 @@ export default function QuickSupplierSearch({
     <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
       <form onSubmit={run} className="space-y-3">
         <div>
-          <label className="font-mono text-xs uppercase tracking-wide text-paper-200/85">Item name</label>
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="e.g. centrifugal pump"
-            className="mt-1 w-full rounded-lg border border-ink-600 bg-ink-800 px-3 py-2 font-mono text-sm text-paper-100"
-          />
+          <label htmlFor="quick-supplier-item-name" className="font-mono text-xs uppercase tracking-wide text-paper-200/85">Item name</label>
+          <div className="relative mt-1" ref={searchContainerRef}>
+            <input
+              id="quick-supplier-item-name"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded={suggestionsOpen && name.trim().length > 0}
+              aria-controls="quick-supplier-item-suggestions"
+              aria-activedescendant={activeSuggestion >= 0 ? `quick-supplier-item-option-${activeSuggestion}` : undefined}
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setSuggestionsOpen(Boolean(e.target.value.trim()));
+                setActiveSuggestion(-1);
+              }}
+              onFocus={() => {
+                if (name.trim()) setSuggestionsOpen(true);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown" && suggestions.length) {
+                  event.preventDefault();
+                  setSuggestionsOpen(true);
+                  setActiveSuggestion((current) => (current + 1) % suggestions.length);
+                } else if (event.key === "ArrowUp" && suggestions.length) {
+                  event.preventDefault();
+                  setSuggestionsOpen(true);
+                  setActiveSuggestion((current) => (current <= 0 ? suggestions.length - 1 : current - 1));
+                } else if (event.key === "Escape") {
+                  setSuggestionsOpen(false);
+                  setActiveSuggestion(-1);
+                } else if (event.key === "Enter" && suggestionsOpen && suggestions.length) {
+                  event.preventDefault();
+                  const selected = suggestions[activeSuggestion >= 0 ? activeSuggestion : 0];
+                  setName(selected.company_name || selected.business_scope);
+                  setSuggestionsOpen(false);
+                  setActiveSuggestion(-1);
+                }
+              }}
+              placeholder="e.g. centrifugal pump"
+              className="w-full rounded-lg border border-ink-600 bg-ink-800 px-3 py-2 pr-10 font-mono text-sm text-paper-100"
+            />
+            {(directoryLoading || loading) && (
+              <span
+                aria-label={directoryLoading ? "Loading supplier directory" : "Searching suppliers"}
+                className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin rounded-full border-2 border-paper-200/20 border-t-teal"
+              />
+            )}
+            {suggestionsOpen && name.trim() && (
+              <div
+                id="quick-supplier-item-suggestions"
+                role="listbox"
+                className="absolute left-0 right-0 top-full z-50 mt-1 max-h-60 overflow-y-auto rounded-lg border border-[#9E0000]/60 bg-[#19191C] shadow-2xl"
+              >
+                {directoryLoading ? (
+                  <p className="px-3 py-2.5 font-mono text-xs text-paper-200/65">Loading supplier directory…</p>
+                ) : suggestions.length ? (
+                  suggestions.map((supplier, index) => {
+                    const title = supplier.company_name || supplier.business_scope || "Supplier";
+                    const tags = supplierTags(supplier.tags);
+                    const detail = [...new Set([supplier.business_scope, ...tags].filter(Boolean))].join(" · ");
+                    return (
+                      <button
+                        key={supplier.id}
+                        id={`quick-supplier-item-option-${index}`}
+                        type="button"
+                        role="option"
+                        aria-selected={activeSuggestion === index}
+                        onMouseEnter={() => setActiveSuggestion(index)}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          setName(title);
+                          setSuggestionsOpen(false);
+                          setActiveSuggestion(-1);
+                        }}
+                        className={`block w-full px-3 py-2 text-left transition ${
+                          activeSuggestion === index
+                            ? "bg-[#4D0000]/50 text-white"
+                            : "text-paper-100 hover:bg-[#4D0000]/40 hover:text-white"
+                        }`}
+                      >
+                        <span className="block truncate font-mono text-xs font-semibold">
+                          <HighlightMatch text={title} query={name} />
+                        </span>
+                        {detail && (
+                          <span className="mt-0.5 block truncate font-mono text-[10px] text-paper-200/60">
+                            <HighlightMatch text={detail} query={name} />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <p className="px-3 py-2.5 font-mono text-xs text-paper-200/65">
+                    No matching items found. Continue typing to search online...
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </div>
         <div>
           <label className="font-mono text-xs uppercase tracking-wide text-paper-200/85">Description (optional)</label>

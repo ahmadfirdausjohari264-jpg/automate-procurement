@@ -8,6 +8,8 @@ reproducible.
 import os
 from typing import Dict, List, Optional
 
+from server.email_sanitizer import sanitize_email_text
+
 # Signature appended to the email; override with the RFQ_SIGNATURE env var.
 DEFAULT_SIGNATURE = "Best regards,\nProcurement Team"
 
@@ -141,7 +143,10 @@ class RFQEmailGenerator:
             "",
             self.signature,
         ]
-        return {"subject": subject, "body": "\n".join(lines)}
+        return {
+            "subject": sanitize_email_text(subject),
+            "body": sanitize_email_text("\n".join(lines)),
+        }
 
     def build_emails(self, data: Dict) -> List[Dict[str, str]]:
         """Return a single RFQ email covering every line item (empty if none)."""

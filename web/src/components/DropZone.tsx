@@ -33,6 +33,19 @@ async function traverse(entry: FileSystemEntry, files: File[]): Promise<void> {
   }
 }
 
+/** Collect files from a dropped document or recursively traversed folder. */
+export async function collectFilesFromDrop(dataTransfer: DataTransfer): Promise<File[]> {
+  const files: File[] = [];
+  const entries = Array.from(dataTransfer.items)
+    .map((item) => item.webkitGetAsEntry?.())
+    .filter((entry): entry is FileSystemEntry => Boolean(entry));
+  if (entries.length) {
+    for (const entry of entries) await traverse(entry, files);
+    return files;
+  }
+  return Array.from(dataTransfer.files);
+}
+
 /** Props for the DropZone component. */
 interface Props {
   onFiles: (files: File[]) => void;
@@ -53,21 +66,9 @@ export default function DropZone({ onFiles, onOpenHistory, disabled }: Props) {
       setDragging(false);
       if (disabled) return;
 
-      const files: File[] = [];
-      const items = e.dataTransfer.items;
-      const entries: FileSystemEntry[] = [];
-      for (const item of Array.from(items)) {
-        const entry = item.webkitGetAsEntry?.();
-        if (entry) entries.push(entry);
-      }
-      if (entries.length) {
-        for (const entry of entries) await traverse(entry, files);
-      } else {
-        for (const f of Array.from(e.dataTransfer.files)) {
-          if (isSupportedItbFile(f.name)) files.push(f);
-        }
-      }
-      if (files.length) onFiles(files);
+      const files = await collectFilesFromDrop(e.dataTransfer);
+      const supported = files.filter((file) => isSupportedItbFile(file.name));
+      if (supported.length) onFiles(supported);
     },
     [onFiles, disabled]
   );

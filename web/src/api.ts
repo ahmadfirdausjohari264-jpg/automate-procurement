@@ -11,7 +11,13 @@ import type {
   SupplierDraft,
   SupplierImportResult,
   SupplierMode,
-  SupplierScope,
+  VSmartBid,
+  VSmartAiAnalysisResult,
+  VSmartCase,
+  VSmartCatalogDraftRecord,
+  VSmartCatalogMatch,
+  VSmartCatalogRecord,
+  VSmartDocumentParseResult,
 } from "./types";
 
 const BASE = "/api";
@@ -28,6 +34,235 @@ async function request(input: string, init: RequestInit = {}): Promise<Response>
   return res;
 }
 
+async function vsmartJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await request(`${BASE}${path}`, init);
+  if (!res.ok) {
+    const raw = await res.text();
+    let detail: unknown = raw;
+    try {
+      const parsed = JSON.parse(raw) as { detail?: unknown };
+      detail = parsed.detail ?? raw;
+      if (typeof detail !== "string") {
+        const message = typeof detail === "object" && detail !== null
+          ? (detail as Record<string, unknown>).message
+          : undefined;
+        detail = typeof message === "string" ? message : JSON.stringify(detail);
+      }
+    } catch {
+      // Plain-text error body.
+    }
+    throw new Error(typeof detail === "string" && detail ? detail : `V-SMART request failed (${res.status})`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function listVSmartCases(): Promise<VSmartCase[]> {
+  const result = await vsmartJson<{ cases: VSmartCase[] }>("/vsmart/cases");
+  return result.cases;
+}
+
+export function parseVSmartDocuments(files: File[]): Promise<VSmartDocumentParseResult> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file, file.name);
+  return vsmartJson<VSmartDocumentParseResult>("/vsmart/parse-documents", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function analyzeVSmartDocuments(
+  files: File[],
+  confirmedExternalAi: boolean,
+): Promise<VSmartAiAnalysisResult> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file, file.name);
+  form.append("confirmed_external_ai", String(confirmedExternalAi));
+  return vsmartJson<VSmartAiAnalysisResult>("/vsmart/analyze-documents", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function listVSmartCatalog(): Promise<VSmartCatalogRecord[]> {
+  return vsmartJson<{ records: VSmartCatalogRecord[] }>("/vsmart/catalog")
+    .then((result) => result.records);
+}
+
+export function previewVSmartCatalogImport(
+  files: File[],
+  confirmedExternalAi: boolean,
+): Promise<{
+  files: Array<{ filename: string; status: string; record_count: number; message?: string }>;
+  records: VSmartCatalogDraftRecord[];
+  warnings: string[];
+  provider: string | null;
+}> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file, file.name);
+  form.append("confirmed_external_ai", String(confirmedExternalAi));
+  return vsmartJson<{
+    files: Array<{ filename: string; status: string; record_count: number; message?: string }>;
+    records: VSmartCatalogDraftRecord[];
+    warnings: string[];
+    provider: string | null;
+  }>("/vsmart/catalog/preview", { method: "POST", body: form });
+}
+
+export function saveVSmartCatalogImport(
+  files: File[],
+  records: VSmartCatalogDraftRecord[],
+): Promise<{
+  records: VSmartCatalogRecord[];
+  added: number;
+  skipped_duplicates: number;
+}> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file, file.name);
+  form.append("records_json", JSON.stringify(records));
+  return vsmartJson<{
+    records: VSmartCatalogRecord[];
+    added: number;
+    skipped_duplicates: number;
+  }>("/vsmart/catalog", { method: "POST", body: form });
+}
+
+export function findVSmartCatalogMatches(
+  category: string,
+  specifications: Record<string, string>,
+): Promise<{ matches: VSmartCatalogMatch[] }> {
+  return vsmartJson<{ matches: VSmartCatalogMatch[] }>("/vsmart/catalog/matches", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ category, specifications }),
+  });
+}
+
+export function deleteVSmartCatalogRecord(id: string): Promise<{ deleted: boolean }> {
+  return vsmartJson<{ deleted: boolean }>(`/vsmart/catalog/${id}`, { method: "DELETE" });
+}
+
+export function createVSmartCase(
+  payload: { title?: string; inputs?: Record<string, string | boolean> } = {},
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>("/vsmart/cases", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateVSmartCase(
+  id: string,
+  payload: {
+    title?: string;
+    inputs?: Record<string, string | boolean>;
+    rfq_text?: string;
+    bids?: VSmartBid[];
+    weights?: Record<string, number>;
+  },
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function validateVSmartCase(id: string): Promise<{
+  case: VSmartCase;
+  status: string;
+  issues: string[];
+  standards_status: string;
+}> {
+  return vsmartJson(`/vsmart/cases/${id}/validate`, { method: "POST" });
+}
+
+export function reviewVSmartRfq(
+  id: string,
+  reviewed: boolean,
+  note: string,
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/rfq-review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reviewed, note }),
+  });
+}
+
+export function discoverVSmartSuppliers(
+  id: string,
+  query: string,
+): Promise<{ case: VSmartCase; results: VSmartCase["suppliers"]; backend: string }> {
+  return vsmartJson(`/vsmart/cases/${id}/discover`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query, confirmed_external_search: true }),
+  });
+}
+
+export function reviewVSmartSupplier(
+  id: string,
+  index: number,
+  verificationStatus: "verified" | "rejected",
+  note: string,
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/suppliers/${index}/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ verification_status: verificationStatus, note }),
+  });
+}
+
+export function uploadVSmartQuote(id: string, file: File): Promise<VSmartCase> {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/quotes`, {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function extractVSmartQuote(id: string, quoteId: string): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/quotes/${quoteId}/extract`, {
+    method: "POST",
+  });
+}
+
+export function reviewVSmartQuote(
+  id: string,
+  quoteId: string,
+  fields: Record<string, string | number | boolean | null>,
+  reviewed: boolean,
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/quotes/${quoteId}/review`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fields, reviewed }),
+  });
+}
+
+export function evaluateVSmartCase(
+  id: string,
+  weights: Record<string, number>,
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/evaluate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ weights }),
+  });
+}
+
+export function reviewVSmartRecommendation(
+  id: string,
+  outcome: "endorsed" | "not_endorsed" | "deferred",
+  rationale: string,
+): Promise<VSmartCase> {
+  return vsmartJson<VSmartCase>(`/vsmart/cases/${id}/recommendation-review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ outcome, rationale }),
+  });
+}
 /** Thrown when the session is missing or expired (HTTP 401). */
 export class AuthError extends Error {}
 
@@ -132,6 +367,89 @@ export async function saveEmailDraft(id: string, draft: EmailDraftUpdate): Promi
     throw new Error(detail || `Failed to save email draft (${res.status})`);
   }
   return (await res.json()) as Job;
+}
+
+/** Download currently selected email attachments as a ZIP package. */
+export async function downloadEmailAttachments(
+  id: string,
+  selectedAttachments: string[],
+): Promise<void> {
+  const res = await request(`${BASE}/jobs/${id}/email-draft/attachments/download`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ selected_attachments: selectedAttachments }),
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    let detail = raw;
+    try {
+      detail = JSON.parse(raw).detail || raw;
+    } catch {
+      // Plain-text error body.
+    }
+    throw new Error(detail || `Failed to download attachments (${res.status})`);
+  }
+
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `rfq_email_attachments_${id}.zip`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** Package standalone email-composer files without storing them on the server. */
+export async function packageComposerAttachments(files: File[]): Promise<void> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file, file.name);
+  const res = await request(`${BASE}/email-composer/attachments/package`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    let detail = raw;
+    try {
+      detail = JSON.parse(raw).detail || raw;
+    } catch {
+      // Plain-text error body.
+    }
+    throw new Error(detail || `Failed to package attachments (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "rfq_attachments.zip";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** Parse uploaded tender documents for their client delivery address. */
+export async function parseComposerDeliveryAddress(files: File[]): Promise<string | null> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file, file.name);
+  const res = await request(`${BASE}/email-composer/parse-delivery-address`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    let detail = raw;
+    try {
+      detail = JSON.parse(raw).detail || raw;
+    } catch {
+      // Plain-text error body.
+    }
+    throw new Error(detail || `Could not parse tender delivery address (${res.status})`);
+  }
+  const data = (await res.json()) as { delivery_address?: string | null };
+  return data.delivery_address?.trim() || null;
 }
 
 /** Append files to a finished job and reprocess only the new ones. */
@@ -287,10 +605,9 @@ export async function listAllHistory(): Promise<AdminHistoryOwner[]> {
 
 /* ---------------------------------------------------------- supplier list */
 
-/** Fetch suppliers in the master list. `scope="mine"` (default) is your own
- *  list (plus shared entries); `scope="all"` returns every user's suppliers. */
-export async function listSuppliers(scope: SupplierScope = "mine"): Promise<SavedSupplier[]> {
-  const res = await request(`${BASE}/suppliers?scope=${scope}`);
+/** Fetch the unified master supplier directory. */
+export async function listSuppliers(): Promise<SavedSupplier[]> {
+  const res = await request(`${BASE}/suppliers`);
   if (!res.ok) {
     throw new Error(`Failed to load suppliers (${res.status})`);
   }

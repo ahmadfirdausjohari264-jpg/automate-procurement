@@ -6,7 +6,7 @@ import {
   listSuppliers,
   updateSupplier,
 } from "../api";
-import type { AuthUser, Job, SavedSupplier, SupplierDraft, SupplierScope } from "../types";
+import type { AuthUser, Job, SavedSupplier, SupplierDraft } from "../types";
 
 /** Blank draft used by the "add supplier" form. */
 const EMPTY_DRAFT: SupplierDraft = {
@@ -17,18 +17,86 @@ const EMPTY_DRAFT: SupplierDraft = {
   contact: "",
   source: "",
   notes: "",
-  tags: "",
+  tags: [],
 };
 
-const FIELDS: { key: keyof SupplierDraft; label: string; placeholder: string }[] = [
+const FIELDS: { key: keyof Omit<SupplierDraft, "tags" | "notes">; label: string; placeholder: string }[] = [
   { key: "company_name", label: "company", placeholder: "Acme Industrial Ltd" },
   { key: "business_scope", label: "business / scope", placeholder: "industrial valves and maintenance" },
   { key: "website", label: "website", placeholder: "https://acme.com" },
   { key: "email", label: "email", placeholder: "sales@acme.com" },
   { key: "contact", label: "contact", placeholder: "name / phone" },
   { key: "source", label: "source", placeholder: "where you found them" },
-  { key: "tags", label: "tags", placeholder: "steel, fasteners" },
 ];
+
+function normalizeSupplierTags(value: unknown): string[] {
+  const rawTags = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[;,\n]+/)
+      : [];
+  return [...new Set(rawTags
+    .filter((tag): tag is string => typeof tag === "string")
+    .map((tag) => tag.trim().toLowerCase().replace(/^[^\w]+|[^\w]+$/g, "").replace(/\s+/g, " "))
+    .filter(Boolean))];
+}
+
+function SupplierTagInput({
+  tags,
+  onChange,
+}: {
+  tags: string[];
+  onChange: (tags: string[]) => void;
+}) {
+  const [value, setValue] = useState("");
+
+  const addTags = (input: string) => {
+    const additions = normalizeSupplierTags(input);
+    if (additions.length) onChange([...new Set([...tags, ...additions])]);
+  };
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#4A4A4A]/40 bg-[#1C1C1C] p-2">
+      {tags.map((tag) => (
+        <span
+          key={tag}
+          className="flex items-center gap-1.5 rounded-md border border-[#9E0000]/50 bg-[#4D0000]/40 px-2.5 py-1 font-mono text-xs text-red-200"
+        >
+          {tag}
+          <button
+            type="button"
+            aria-label={`Remove ${tag} tag`}
+            onClick={() => onChange(tags.filter((current) => current !== tag))}
+            className="text-red-200/70 transition hover:text-white"
+          >
+            ×
+          </button>
+        </span>
+      ))}
+      <input
+        value={value}
+        onChange={(event) => {
+          const parts = event.target.value.split(",");
+          if (parts.length > 1) {
+            addTags(parts.slice(0, -1).join(","));
+            setValue(parts[parts.length - 1]);
+          } else {
+            setValue(event.target.value);
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === ",") {
+            event.preventDefault();
+            addTags(value);
+            setValue("");
+          }
+        }}
+        placeholder="+ Add tag..."
+        className="min-w-32 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-paper-50 placeholder:text-paper-200/50 focus:outline-none"
+      />
+    </div>
+  );
+}
 
 /** Does a saved supplier match the free-text query (name/site/email/tags)? */
 function matches(supplier: SavedSupplier, query: string): boolean {
@@ -40,7 +108,7 @@ function matches(supplier: SavedSupplier, query: string): boolean {
     supplier.email,
     supplier.contact,
     supplier.source,
-    supplier.tags,
+    ...normalizeSupplierTags(supplier.tags),
     supplier.notes,
   ]
     .join(" ")
@@ -72,7 +140,6 @@ export default function SupplierDirectory({
 }) {
   const [items, setItems] = useState<SavedSupplier[]>([]);
   const [loading, setLoading] = useState(true);
-  const [scope, setScope] = useState<SupplierScope>("mine");
   const [draft, setDraft] = useState<SupplierDraft>(EMPTY_DRAFT);
   const [adding, setAdding] = useState(false);
   const [localShowForm, setLocalShowForm] = useState(false);
@@ -80,7 +147,6 @@ export default function SupplierDirectory({
   const [editDraft, setEditDraft] = useState<SupplierDraft>(EMPTY_DRAFT);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const isAdmin = user?.role === "admin";
   const showForm = controlledShowForm ?? localShowForm;
   const activeQuery = query ?? "";
   const setShowForm = (value: boolean) => {
@@ -88,10 +154,10 @@ export default function SupplierDirectory({
     else setLocalShowForm(value);
   };
 
-  const load = async (which: SupplierScope = scope) => {
+  const load = async () => {
     setLoading(true);
     try {
-      setItems(await listSuppliers(which));
+      setItems(await listSuppliers());
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -100,13 +166,9 @@ export default function SupplierDirectory({
   };
 
   useEffect(() => {
-    if (!isAdmin && scope === "all") {
-      setScope("mine");
-      return;
-    }
-    load(scope);
+    load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope, isAdmin, refreshKey]);
+  }, [refreshKey]);
 
   /** Whether the current user may edit/delete a supplier entry. */
   const canEdit = (s: SavedSupplier) => !s.owner || s.owner === user?.id;
@@ -155,7 +217,7 @@ export default function SupplierDirectory({
           contact: s.contact ?? "",
           source: s.source ?? "",
           notes: row.item_name ? `for ${row.item_name}` : "",
-          tags: "",
+          tags: [],
         });
       }
     }
@@ -185,7 +247,7 @@ export default function SupplierDirectory({
       contact: s.contact,
       source: s.source,
       notes: s.notes,
-      tags: s.tags,
+      tags: normalizeSupplierTags(s.tags),
     });
   };
 
@@ -221,37 +283,10 @@ export default function SupplierDirectory({
         <div>
           <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">Master supplier list</p>
           <p className="mt-1 font-mono text-[11px] text-paper-200/80">
-            {items.length} supplier{items.length === 1 ? "" : "s"} shown ·{" "}
-            {scope === "mine" ? "your list" : "every user's list"}
+            {filtered.length} supplier{filtered.length === 1 ? "" : "s"} shown · master directory
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex overflow-hidden rounded-lg border border-ink-600">
-            <button
-              onClick={() => setScope("mine")}
-              title="Show only your own suppliers"
-              className={`px-3 py-2 font-mono text-xs transition ${
-                scope === "mine"
-                  ? "bg-maroon text-paper-50"
-                  : "text-paper-200/90 hover:text-paper-50"
-              }`}
-            >
-              my list
-            </button>
-            {isAdmin && (
-              <button
-                onClick={() => setScope("all")}
-                title="Show suppliers saved by every user"
-                className={`border-l border-ink-600 px-3 py-2 font-mono text-xs transition ${
-                  scope === "all"
-                    ? "bg-maroon text-paper-50"
-                    : "text-paper-200/90 hover:text-paper-50"
-                }`}
-              >
-                all users
-              </button>
-            )}
-          </div>
           {job?.result?.suppliers?.some((r) => (r.suppliers?.length ?? 0) > 0) && (
             <button
               onClick={importFromRun}
@@ -264,13 +299,6 @@ export default function SupplierDirectory({
           )}
         </div>
       </div>
-
-      {scope === "all" && (
-        <p className="mt-3 rounded-lg border border-ink-700 bg-ink-800/40 p-2.5 font-mono text-[11px] text-paper-200/85">
-          Viewing suppliers from every user. Entries owned by someone else are read-only —
-          switch to <span className="text-paper-100">my list</span> to edit your own.
-        </p>
-      )}
 
       {notice && (
         <p className="mt-3 rounded-lg border border-teal/30 bg-teal/5 p-2.5 font-mono text-[11px] text-teal">
@@ -296,6 +324,13 @@ export default function SupplierDirectory({
                 />
               </label>
             ))}
+            <label className="flex flex-col gap-1 sm:col-span-2">
+              <span className="font-mono text-[10px] uppercase tracking-wide text-paper-200/85">tags</span>
+              <SupplierTagInput
+                tags={draft.tags}
+                onChange={(tags) => setDraft((current) => ({ ...current, tags }))}
+              />
+            </label>
             <label className="flex flex-col gap-1 sm:col-span-2">
               <span className="font-mono text-[10px] uppercase tracking-wide text-paper-200/85">notes</span>
               <input
@@ -345,7 +380,7 @@ export default function SupplierDirectory({
               <tr>
                 <th className="px-3 py-3 font-medium">ID</th>
                 <th className="px-3 py-3 font-medium">NAME</th>
-                <th className="px-3 py-3 font-medium">BUSINESS / SCOPE</th>
+                <th className="px-3 py-3 font-medium">BUSINESS SCOPE / TAGS</th>
                 <th className="px-3 py-3 font-medium">SOURCE / ACTIONS</th>
               </tr>
             </thead>
@@ -367,6 +402,13 @@ export default function SupplierDirectory({
                             />
                           </label>
                         ))}
+                        <label className="flex flex-col gap-1 sm:col-span-2">
+                          <span className="font-mono text-[10px] uppercase tracking-wide text-paper-200/85">tags</span>
+                          <SupplierTagInput
+                            tags={editDraft.tags}
+                            onChange={(tags) => setEditDraft((current) => ({ ...current, tags }))}
+                          />
+                        </label>
                         <label className="flex flex-col gap-1 sm:col-span-2">
                           <span className="font-mono text-[10px] uppercase tracking-wide text-paper-200/85">notes</span>
                           <input
@@ -410,8 +452,18 @@ export default function SupplierDirectory({
                       )}
                     </td>
                     <td className="max-w-72 px-3 py-3 text-paper-200/90">
-                      <div>{s.business_scope || "—"}</div>
-                      {s.tags && <div className="mt-1 text-[10px] text-paper-200/65">{s.tags}</div>}
+                      {normalizeSupplierTags(s.tags).length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5" title={s.business_scope}>
+                          {normalizeSupplierTags(s.tags).map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-md border border-[#9E0000]/50 bg-[#4D0000]/40 px-2.5 py-1 font-mono text-xs text-red-200"
+                            >
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      ) : <div>{s.business_scope || "—"}</div>}
                       {s.notes && <div className="mt-1 text-[10px] text-paper-200/60">{s.notes}</div>}
                       <div className="mt-1 flex flex-wrap gap-x-3 text-[10px] text-paper-200/70">
                         {s.contact && <span>{s.contact}</span>}

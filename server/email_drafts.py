@@ -1,7 +1,10 @@
 """Build editable supplier email drafts from completed specification data."""
 from datetime import datetime
+import re
 import uuid
 from typing import Dict, List
+
+from server.email_sanitizer import sanitize_email_text
 
 
 def _text(value) -> str:
@@ -37,6 +40,34 @@ def _requirements(data: Dict) -> List[str]:
             if text and text not in values:
                 values.append(text)
     return values
+
+
+def sync_attachment_references(body: str, available: List[Dict],
+                               selected_ids: List[str]) -> str:
+    """Remove inline document references for attachments that are unchecked."""
+    text = sanitize_email_text(body)
+    selected = set(selected_ids)
+    for attachment in available:
+        if attachment.get("id") in selected:
+            continue
+        name = _text(attachment.get("name"))
+        kind = _text(attachment.get("kind"))
+        patterns = []
+        if kind == "specification":
+            patterns.extend([
+                r"Please\s+refer\s+to\s+the\s+attached\s+document\s*\([^)]*\)\s*(?:for[^.\n]*)?\.",
+                r"Please\s+refer\s+to\s+the\s+attached\s+specification\s*sheet[^.\n]*\.",
+                r"\b(?:the\s+)?(?:attached\s+)?technical[_ ]specifications\b",
+            ])
+        if name:
+            patterns.append(re.escape(name))
+
+        for pattern in patterns:
+            text = re.sub(pattern, "", text, flags=re.IGNORECASE)
+
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def _format_item(item: Dict, index: int) -> List[str]:
@@ -79,6 +110,8 @@ def build_email_draft(job, mode: str = "pipeline") -> Dict:
     supplier_name = _text(supplier.get("company_name"))
     supplier_email = _text(supplier.get("email"))
     deadline = _text(meta.get("submission_deadline") or meta.get("deadline"))
+    delivery_date = _text(meta.get("delivery_date"))
+    delivery_address = _text(meta.get("delivery_address") or meta.get("delivery_location"))
     dates = [_text(value) for value in data.get("dates") or [] if _text(value)]
     requirements = _requirements(data)
 
@@ -160,6 +193,9 @@ def build_email_draft(job, mode: str = "pipeline") -> Dict:
         ("supplier_email", supplier_email),
         ("specification_version", version_tag),
         ("submission_deadline", deadline),
+        ("quotation_deadline", deadline),
+        ("delivery_date", delivery_date),
+        ("delivery_address", delivery_address),
     ):
         if value:
             summary[key] = value
@@ -180,8 +216,10 @@ def build_email_draft(job, mode: str = "pipeline") -> Dict:
         "to": to,
         "cc": cc,
         "bcc": bcc,
-        "subject": subject,
-        "body": "\n".join(lines),
+        "subject": sanitize_email_text(subject),
+        "body": sanitize_email_text("\n".join(lines)),
+        "template_format": "formal",
+        "custom_template": "",
         "available_attachments": attachment_options,
         "selected_attachments": [],
         "summary": summary,

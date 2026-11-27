@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-type WorkspaceTab = "dashboard" | "joblist" | "directory" | "emails" | "settings";
+type WorkspaceTab = "dashboard" | "joblist" | "directory" | "vsmart" | "emails" | "settings" | "generate-email";
 
 interface Props {
   activeTab: WorkspaceTab;
@@ -30,6 +30,11 @@ const navItems: { id: WorkspaceTab; label: string; icon: ReactNode }[] = [
     label: "Client / Contractor List",
     icon: <path d="M3 21h18M5 21V7l7-4 7 4v14M9 10h1m4 0h1m-6 4h1m4 0h1m-5 7v-4h2v4" />,
   },
+  {
+    id: "vsmart",
+    label: "V-SMART Valve System",
+    icon: <><path d="M4 12h16M7 8v8m10-8v8" /><circle cx="12" cy="12" r="3" /></>,
+  },
 ];
 
 /** Navigation sidebar; saved runs remain available from JobList history. */
@@ -48,6 +53,7 @@ export default function HistorySidebar({
     onNavigate(tab);
     onClose();
   };
+  const activeGenerateEmail = activeTab === "generate-email";
 
   return (
     <>
@@ -238,11 +244,16 @@ export default function HistorySidebar({
             }}
             title={collapsed ? "Generate Email" : undefined}
             aria-label="Generate Email"
-            className={`flex w-full items-center gap-3 rounded-lg border border-red/45 bg-red/10 px-3 py-3 text-left text-paper-50 transition hover:border-red hover:bg-red/15 hover:shadow-[0_0_18px_rgba(230,57,70,0.14)] ${
+            aria-current={activeGenerateEmail ? "page" : undefined}
+            className={`flex w-full items-center gap-3 rounded-lg border px-3 py-3 text-left text-paper-50 transition ${
+              activeGenerateEmail
+                ? "border-[#9E0000]/60 bg-[#4D0000]/40"
+                : "border-red/45 bg-red/10 hover:border-red hover:bg-red/15 hover:shadow-[0_0_18px_rgba(230,57,70,0.14)]"
+            } ${
               collapsed ? "md:justify-center md:px-0" : ""
             }`}
           >
-            <svg className="h-4 w-4 shrink-0 text-red" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg className={`h-4 w-4 shrink-0 ${activeGenerateEmail ? "text-red" : "text-paper-200/80"}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <rect x="3" y="5" width="18" height="14" rx="2" />
               <path d="m3 7 9 6 9-6" />
             </svg>

@@ -17,6 +17,7 @@ import ClientContractorWorkspace from "./components/ClientContractorWorkspace";
 import Dashboard from "./components/Dashboard";
 import DropZone from "./components/DropZone";
 import EmailDraftPage from "./components/EmailDraftPage";
+import GenerateEmailView from "./components/GenerateEmailView";
 import HistoryDrawer from "./components/HistoryDrawer";
 import HistorySidebar from "./components/HistorySidebar";
 import JobPanel from "./components/JobPanel";
@@ -25,10 +26,18 @@ import Results from "./components/Results";
 import RfqEmails from "./components/RfqEmails";
 import SettingsPanel, { parseSkipList } from "./components/SettingsPanel";
 import UsersAdmin from "./components/UsersAdmin";
+import VSmart from "./components/VSmart";
 import VersionsAudit from "./components/VersionsAudit";
 import useOnClickOutside from "./hooks/useOnClickOutside";
 import { getFileTypeBadge } from "./itbFiles";
-import type { AuthUser, HistoryItem, Job, QuotaStatus } from "./types";
+import type {
+  AuthUser,
+  HistoryItem,
+  Job,
+  QuotaStatus,
+  VSmartCatalogRecord,
+  VSmartComposerHandoff,
+} from "./types";
 
 /** Format a byte count as a short human-readable string (B / KB / MB). */
 function formatBytes(bytes: number): string {
@@ -37,7 +46,38 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-type TabId = "dashboard" | "joblist" | "directory" | "emails" | "settings";
+type TabId = "dashboard" | "joblist" | "directory" | "vsmart" | "emails" | "settings" | "generate-email";
+const WORKSPACE_STATE_KEY = "procurement-workspace-state-v1";
+const TAB_IDS: TabId[] = [
+  "dashboard",
+  "joblist",
+  "directory",
+  "vsmart",
+  "emails",
+  "settings",
+  "generate-email",
+];
+
+type WorkspaceState = {
+  tab: TabId;
+  showEmailDraft: boolean;
+  jobId: string | null;
+};
+
+function readWorkspaceState(): WorkspaceState {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_STATE_KEY);
+    if (!raw) return { tab: "dashboard", showEmailDraft: false, jobId: null };
+    const saved = JSON.parse(raw) as Partial<WorkspaceState>;
+    return {
+      tab: TAB_IDS.includes(saved.tab as TabId) ? saved.tab as TabId : "dashboard",
+      showEmailDraft: saved.showEmailDraft === true,
+      jobId: typeof saved.jobId === "string" && saved.jobId ? saved.jobId : null,
+    };
+  } catch {
+    return { tab: "dashboard", showEmailDraft: false, jobId: null };
+  }
+}
 
 /** Human labels for AI providers, used by the API-key setup wall. */
 const PROVIDER_LABELS: Record<string, string> = {
@@ -70,8 +110,13 @@ export default function App() {
   const [includeImages, setIncludeImages] = useState(true);
   const [skipFiles, setSkipFiles] = useState("");
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
-  const [tab, setTab] = useState<TabId>("dashboard");
-  const [showEmailDraft, setShowEmailDraft] = useState(false);
+  const [tab, setTab] = useState<TabId>(() => readWorkspaceState().tab);
+  const [vsmartHandoff, setVsmartHandoff] = useState<VSmartComposerHandoff | null>(null);
+  const [showEmailDraft, setShowEmailDraft] = useState(
+    () => readWorkspaceState().showEmailDraft,
+  );
+  const [initialJobId, setInitialJobId] = useState(() => readWorkspaceState().jobId);
+  const [workspaceRestored, setWorkspaceRestored] = useState(false);
   const [globalSearch, setGlobalSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -134,7 +179,8 @@ export default function App() {
   }, [user, activeProvider]);
   const needsSetup = !!user && missingProviders.length > 0;
   // Reading saved suppliers needs no AI key; only AI work (jobs/search) does.
-  const canBrowseWithoutKey = tab === "dashboard" || tab === "directory";
+  const canBrowseWithoutKey =
+    tab === "dashboard" || tab === "directory" || tab === "vsmart" || tab === "generate-email";
   const reportError = useCallback((message: string) => setError(message), []);
   const matchingHistory = useMemo(() => {
     const query = globalSearch.trim().toLowerCase();
@@ -179,6 +225,56 @@ export default function App() {
     if (!user) return;
     loadHistory();
   }, [user, loadHistory]);
+
+  useEffect(() => {
+    if (!user) return;
+    if (!initialJobId) {
+      setWorkspaceRestored(true);
+      return;
+    }
+
+    let cancelled = false;
+    getJob(initialJobId)
+      .then((savedJob) => {
+        if (cancelled) return;
+        setJob(savedJob);
+        if (savedJob.status === "queued" || savedJob.status === "running") {
+          setPollId(savedJob.id);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setError(cause instanceof Error
+          ? `Could not restore the last open JobList run: ${cause.message}`
+          : "Could not restore the last open JobList run.");
+        setShowEmailDraft(false);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setWorkspaceRestored(true);
+          setInitialJobId(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, initialJobId]);
+
+  useEffect(() => {
+    if (!user || !workspaceRestored) return;
+    try {
+      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({
+        tab,
+        showEmailDraft,
+        jobId: job?.id ?? null,
+      }));
+    } catch (cause) {
+      setError(cause instanceof Error
+        ? `Could not save your current workspace page: ${cause.message}`
+        : "Could not save your current workspace page.");
+    }
+  }, [user, workspaceRestored, tab, showEmailDraft, job?.id]);
 
   // Refresh the Google-Search grounding quota badge every 30s (cheap, no API cost).
   useEffect(() => {
@@ -332,6 +428,9 @@ export default function App() {
     setShowEmailDraft(false);
     setFiles([]);
     setTab("dashboard");
+    setInitialJobId(null);
+    setWorkspaceRestored(false);
+    localStorage.removeItem(WORKSPACE_STATE_KEY);
   };
 
   const done = job?.status === "done";
@@ -346,6 +445,45 @@ export default function App() {
     setShowEmailDraft(true);
     setTab("joblist");
   };
+  const openStandaloneEmailComposer = () => {
+    setError(null);
+    setSidebarOpen(false);
+    setTab("generate-email");
+  };
+  const useVSmartSpecInComposer = useCallback((spec: VSmartComposerHandoff) => {
+    setVsmartHandoff(spec);
+    setSidebarOpen(false);
+    setTab("generate-email");
+  }, []);
+  const useCatalogCandidateInComposer = useCallback((
+    candidate: VSmartCatalogRecord,
+    requiredSpecifications: Record<string, string>,
+  ) => {
+    const catalogSpecifications = Object.entries(candidate.specifications).filter(([key, value]) => (
+      value.trim() && !/(^|_)(brand|manufacturer|model|vendor|part_number)(_|$)/i.test(key)
+    ));
+    const description = [
+      "Shared catalog candidate · exact match for the fields entered · unverified.",
+      "Requested fields:",
+      ...Object.entries(requiredSpecifications).map(([key, value]) => `${key.replace(/_/g, " ")}: ${value}`),
+      "Catalog values:",
+      ...catalogSpecifications.map(([key, value]) => `${key.replace(/_/g, " ")}: ${value}`),
+      "This comparison is not an engineering-approved equivalence. Review the retained source document and confirm suitability before purchase.",
+    ].join("\n");
+    useVSmartSpecInComposer({
+      id: crypto.randomUUID(),
+      itemTag: "V-SMART catalog candidate",
+      description,
+      connectionType: candidate.specifications.end_connection || requiredSpecifications.end_connection || "",
+      pressureRating: candidate.specifications.pressure_class || requiredSpecifications.pressure_class || "",
+      temperatureRating: candidate.specifications.design_temperature || candidate.specifications.operating_temperature || "",
+      quantity: "1",
+      unit: "PC",
+    });
+  }, [useVSmartSpecInComposer]);
+  const clearVSmartComposerHandoff = useCallback((id: string) => {
+    setVsmartHandoff((current) => current?.id === id ? null : current);
+  }, []);
 
   // Gate the whole app behind the login screen until a session is confirmed.
   if (!authChecked) {
@@ -357,6 +495,13 @@ export default function App() {
   }
   if (!user) {
     return <Login onSuccess={setUser} />;
+  }
+  if (!workspaceRestored) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-grid">
+        <p className="font-mono text-xs text-paper-200/85">restoring your last workspace…</p>
+      </div>
+    );
   }
 
   return (
@@ -370,7 +515,7 @@ export default function App() {
         onToggle={() => setSidebarCollapsed((collapsed) => !collapsed)}
         onNavigate={setTab}
         onNew={startNew}
-        onGenerateEmail={openEmailFromDirectory}
+        onGenerateEmail={openStandaloneEmailComposer}
       />
 
       <div className="min-w-0 flex-1">
@@ -781,8 +926,22 @@ export default function App() {
               user={user}
               initialQuery={directorySearchSeed}
               onError={reportError}
-              onUpdated={setJob}
               onGenerateEmail={openEmailFromDirectory}
+              catalogCanUseAi={Boolean(user.keys?.[user.ai_provider ?? "gemini"]?.has_api_key)}
+              catalogAiProviderLabel={PROVIDER_LABELS[user.ai_provider ?? "gemini"] ?? "the configured AI provider"}
+              isAdmin={user.role === "admin"}
+              onUseCatalogCandidate={useCatalogCandidateInComposer}
+            />
+          </section>
+
+          <section className={tab === "vsmart" ? "" : "hidden"}>
+            {tab === "vsmart" && <VSmart onUseInComposer={useVSmartSpecInComposer} />}
+          </section>
+
+          <section className={tab === "generate-email" ? "" : "hidden"}>
+            <GenerateEmailView
+              vsmartHandoff={vsmartHandoff}
+              onVSmartHandoffApplied={clearVSmartComposerHandoff}
             />
           </section>
 

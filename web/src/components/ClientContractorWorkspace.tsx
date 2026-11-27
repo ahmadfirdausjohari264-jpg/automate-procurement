@@ -1,15 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { importSuppliers, parseSupplierFiles } from "../api";
-import type { AuthUser, Job, SupplierDraft } from "../types";
+import type { AuthUser, Job, SupplierDraft, VSmartCatalogRecord } from "../types";
 import QuickSupplierSearch from "./QuickSupplierSearch";
 import SupplierDirectory from "./SupplierDirectory";
-import SupplierPanel from "./SupplierPanel";
+import VSmartCatalogPanel from "./VSmartCatalogPanel";
 
 const FILE_TYPES = ".xlsx,.csv,.pdf,.docx,.pptx,.png,.jpg,.jpeg";
 const EMPTY_TABS = [
   { id: "master", label: "Master Directory" },
   { id: "quick", label: "Quick Search by Name" },
-  { id: "shortlists", label: "Project Shortlists" },
 ] as const;
 type DirectoryTab = (typeof EMPTY_TABS)[number]["id"];
 
@@ -19,16 +18,25 @@ export default function ClientContractorWorkspace({
   user,
   initialQuery,
   onError,
-  onUpdated,
   onGenerateEmail,
+  catalogCanUseAi,
+  catalogAiProviderLabel,
+  isAdmin,
+  onUseCatalogCandidate,
 }: {
   active: boolean;
   job: Job | null;
   user: AuthUser;
   initialQuery?: string;
   onError: (message: string) => void;
-  onUpdated: (job: Job) => void;
   onGenerateEmail: () => void;
+  catalogCanUseAi: boolean;
+  catalogAiProviderLabel: string;
+  isAdmin: boolean;
+  onUseCatalogCandidate: (
+    record: VSmartCatalogRecord,
+    requiredSpecifications: Record<string, string>,
+  ) => void;
 }) {
   const [tab, setTab] = useState<DirectoryTab>("master");
   const [query, setQuery] = useState(initialQuery ?? "");
@@ -40,13 +48,7 @@ export default function ClientContractorWorkspace({
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const directorySearchRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
-
-  useEffect(() => {
-    setQuery("");
-    if (directorySearchRef.current) directorySearchRef.current.value = "";
-  }, []);
 
   useEffect(() => {
     if (initialQuery !== undefined) setQuery(initialQuery);
@@ -145,20 +147,37 @@ export default function ClientContractorWorkspace({
             Client / Contractor List
           </h1>
         </div>
-        <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <label className="min-w-[220px] flex-1 sm:w-64 sm:flex-none">
             <span className="sr-only">Search contractors</span>
-            <input
-              ref={directorySearchRef}
-              id="contractor_directory_search_no_autofill"
-              name="contractor_directory_search_no_autofill"
-              autoComplete="new-password"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search contractors..."
-              className="w-full rounded-lg border border-ink-700 bg-[#16181E] px-3 py-2.5 font-mono text-xs text-paper-50 placeholder:text-paper-200/50 focus:border-rose focus:outline-none"
-            />
+            <div className="relative">
+              <input
+                id="contractor_directory_search"
+                name="contractor_directory_search"
+                autoComplete="off"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search contractors..."
+                className="w-full rounded-lg border border-ink-700 bg-[#16181E] px-3 py-2.5 pr-9 font-mono text-xs text-paper-50 placeholder:text-paper-200/50 focus:border-rose focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  aria-label="Clear contractor search"
+                  onClick={() => setQuery("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 px-1 font-mono text-base leading-none text-paper-200/60 transition hover:text-paper-50"
+                >
+                  ×
+                </button>
+              )}
+            </div>
           </label>
+          <VSmartCatalogPanel
+            canUseAi={catalogCanUseAi}
+            aiProviderLabel={catalogAiProviderLabel}
+            isAdmin={isAdmin}
+            onUseCandidate={onUseCatalogCandidate}
+          />
           <button
             onClick={() => {
               setTab("master");
@@ -355,16 +374,6 @@ export default function ClientContractorWorkspace({
           onError={onError}
           onSaved={() => setRefreshKey((key) => key + 1)}
         />
-      </div>
-
-      <div className={tab === "shortlists" ? "pt-5" : "hidden"}>
-        {job?.status === "done" ? (
-          <SupplierPanel job={job} onError={onError} onUpdated={onUpdated} />
-        ) : (
-          <div className="rounded-xl border border-dashed border-ink-700 bg-[#16181E] p-8 text-center">
-            <p className="font-mono text-xs text-paper-200/80">Open a completed JobList run to review its project shortlist.</p>
-          </div>
-        )}
       </div>
 
       <div className="mt-10 flex justify-end border-t border-ink-800 pt-5">

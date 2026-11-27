@@ -1,7 +1,15 @@
 """FastAPI backend for the Automate Procurement web UI."""
 import os
+import io
+import json
+import math
+import re
+import uuid
+import zipfile
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from tempfile import TemporaryDirectory
+from typing import Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
 try:
@@ -13,9 +21,11 @@ except ImportError:
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from extractors.universal_extractor import UniversalExtractor
+from extractors.pdf_extractor import PDFExtractor, fitz
 
 from .ai_providers import PROVIDERS, get_spec, provider_label
 from .auth import (
@@ -31,11 +41,30 @@ from .auth import (
     user_from_token,
     user_store,
 )
+from .email_composer import COMPOSER_ATTACHMENT_EXTENSIONS, build_attachment_zip
 from .jobs import JobEditError, job_manager
 from .supplier_store import supplier_store
 from .supplier_parser import parse_supplier_files
 from .suppliers import SupplierFinder, quota_status, supplier_finder
-from .upload_guard import MAX_REQUEST_BYTES, UploadValidationError
+from .upload_guard import MAX_REQUEST_BYTES, UploadValidationError, save_uploads
+from .vsmart_store import (
+    QUOTE_EXTENSIONS,
+    evaluate_bids,
+    validate_case_inputs,
+    vsmart_store,
+)
+from .vsmart_parser import (
+    VSMART_DOCUMENT_EXTENSIONS,
+    merge_vsmart_input_suggestions,
+)
+from .vsmart_ai import analyze_vsmart_documents
+from .vsmart_catalog import (
+    CATALOG_UPLOAD_EXTENSIONS,
+    CatalogEvidenceRecord,
+    parse_catalog_document,
+    parse_catalog_spreadsheet,
+    vsmart_catalog_store,
+)
 
 
 class RenameRequest(BaseModel):
@@ -59,6 +88,25 @@ class EmailDraftGenerateRequest(BaseModel):
     mode: str = "scratch"
 
 
+class EmailDraftSummaryUpdate(BaseModel):
+    """Validated editable values shown in the tender information summary."""
+    reference: Optional[str] = Field(None, max_length=1000)
+    client: Optional[str] = Field(None, max_length=1000)
+    title: Optional[str] = Field(None, max_length=2000)
+    item_count: Optional[int] = Field(None, ge=0)
+    specification_status: Optional[str] = Field(None, max_length=500)
+    supplier: Optional[str] = Field(None, max_length=1000)
+    supplier_email: Optional[str] = Field(None, max_length=1000)
+    specification_version: Optional[str] = Field(None, max_length=500)
+    submission_deadline: Optional[str] = Field(None, max_length=500)
+    quotation_deadline: Optional[str] = Field(None, max_length=500)
+    delivery_date: Optional[str] = Field(None, max_length=500)
+    delivery_address: Optional[str] = Field(None, max_length=5000)
+    tender_dates: Optional[List[str]] = Field(None, max_length=100)
+    notes: Optional[List[str]] = Field(None, max_length=100)
+    generated_at: Optional[str] = Field(None, max_length=500)
+
+
 class EmailDraftUpdateRequest(BaseModel):
     """Editable fields saved for a supplier email draft."""
     to: str = Field("", max_length=1000)
@@ -67,6 +115,18 @@ class EmailDraftUpdateRequest(BaseModel):
     mode: str = "scratch"
     subject: str = Field("", max_length=1000)
     body: str = Field("", max_length=50000)
+    template_format: Optional[str] = Field(None, pattern="^(formal|custom)$")
+    custom_template: Optional[str] = Field(None, max_length=50000)
+    composer_line_items: Optional[List[Dict]] = Field(None, max_length=100)
+    composer_requirements: Optional[List[Dict]] = Field(None, max_length=100)
+    composer_excluded_supplier_ids: Optional[List[str]] = Field(None, max_length=100)
+    composer_file_delivery_address: Optional[str] = Field(None, max_length=5000)
+    selected_attachments: List[str] = Field(default_factory=list, max_length=100)
+    summary: Optional[EmailDraftSummaryUpdate] = None
+
+
+class EmailAttachmentZipRequest(BaseModel):
+    """Attachment IDs currently selected by the email composer."""
     selected_attachments: List[str] = Field(default_factory=list, max_length=100)
 
 
@@ -114,7 +174,7 @@ class SupplierPayload(BaseModel):
     contact: Optional[str] = ""
     source: Optional[str] = ""
     notes: Optional[str] = ""
-    tags: Optional[str] = ""
+    tags: Optional[Union[List[str], str]] = Field(default_factory=list)
 
 
 class SupplierImportRequest(BaseModel):
@@ -126,6 +186,57 @@ class SupplierSearchRequest(BaseModel):
     """Body for a standalone supplier search by item name."""
     name: str = Field(..., min_length=1, max_length=500)
     description: Optional[str] = Field("", max_length=2000)
+
+
+class VSmartCaseCreate(BaseModel):
+    title: str = Field("Untitled valve procurement", max_length=300)
+    inputs: Dict = Field(default_factory=dict)
+
+
+class VSmartCaseUpdate(BaseModel):
+    title: Optional[str] = Field(None, max_length=300)
+    inputs: Optional[Dict] = None
+    rfq_text: Optional[str] = Field(None, max_length=50000)
+    suppliers: Optional[List[Dict]] = None
+    bids: Optional[List[Dict]] = None
+    weights: Optional[Dict[str, float]] = None
+
+
+class VSmartDiscoveryRequest(BaseModel):
+    query: str = Field(..., min_length=8, max_length=1000)
+    confirmed_external_search: bool = False
+
+
+class VSmartRfqReviewRequest(BaseModel):
+    reviewed: bool
+    note: str = Field("", max_length=2000)
+
+
+class VSmartSupplierReviewRequest(BaseModel):
+    verification_status: str = Field(..., pattern="^(verified|rejected)$")
+    note: str = Field("", max_length=2000)
+
+
+class VSmartQuoteReviewRequest(BaseModel):
+    fields: Dict = Field(default_factory=dict)
+    reviewed: bool = False
+
+
+class VSmartEvaluationRequest(BaseModel):
+    weights: Dict[str, float] = Field(default_factory=lambda: {
+        "technical": 40, "price": 30, "lead_time": 20, "capability": 10,
+    })
+
+
+class VSmartRecommendationReview(BaseModel):
+    outcome: str = Field(..., pattern="^(endorsed|not_endorsed|deferred)$")
+    rationale: str = Field(..., min_length=5, max_length=4000)
+
+
+class VSmartCatalogMatchRequest(BaseModel):
+    category: str = Field("valve", min_length=1, max_length=120)
+    specifications: Dict[str, str] = Field(default_factory=dict)
+
 
 _DEFAULT_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -200,6 +311,12 @@ class LimitBodySizeMiddleware:
 
 
 app = FastAPI(title="Automate Procurement API", version="0.1.0")
+
+
+@app.on_event("startup")
+def migrate_supplier_business_scope_tags():
+    supplier_store.migrate_business_scope_tags()
+
 
 # Paths that must stay reachable without a session.
 _PUBLIC_PATHS = {
@@ -544,6 +661,793 @@ def _owned_job(job_id: str, user: dict):
     return job
 
 
+def _owned_vsmart_case(case_id: str, user: dict):
+    """Load a V-SMART case within the caller's ownership scope."""
+    try:
+        record = vsmart_store.get(case_id, _owner_scope(user))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="V-SMART case not found.")
+    return record
+
+
+def _quote_suggestions(text: str) -> Dict:
+    """Suggest only explicitly labelled quote fields and retain their evidence."""
+    candidates = {
+        "vendor": r"(?im)^\s*(?:vendor|supplier|manufacturer)\s*(?:name)?\s*[:\-]\s*(.+?)\s*$",
+        "quote_number": r"(?im)^\s*(?:quotation|quote|proposal)\s*(?:no\.?|number|ref(?:erence)?)\s*[:#\-]\s*(.+?)\s*$",
+        "lead_time": r"(?im)^\s*(?:delivery|lead[\s-]*time)\s*[:\-]\s*(.+?)\s*$",
+        "unit_price": r"(?im)^\s*(?:unit\s+price|unit\s+rate)\s*[:\-]\s*((?:MYR|USD|EUR|GBP|RM|\$|€|£)?\s*[\d,]+(?:\.\d{1,2})?)",
+        "total_price": r"(?im)^\s*(?:total\s+(?:price|amount)|grand\s+total)\s*[:\-]\s*((?:MYR|USD|EUR|GBP|RM|\$|€|£)?\s*[\d,]+(?:\.\d{1,2})?)",
+    }
+    suggestions = {}
+    for field, pattern in candidates.items():
+        match = re.search(pattern, text)
+        if match:
+            line = match.group(0).strip()
+            suggestions[field] = {
+                "value": match.group(1).strip(),
+                "evidence": line,
+                "verified": False,
+            }
+    return suggestions
+
+
+@app.post("/api/vsmart/parse-documents")
+async def parse_vsmart_documents(
+    files: List[UploadFile] = File(...),
+    _user: dict = Depends(current_user),
+):
+    """Extract document text locally and return unverified, non-persisted suggestions."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Choose at least one document.")
+
+    try:
+        with TemporaryDirectory(prefix="vsmart-parse-") as temp_dir:
+            names = save_uploads(
+                files,
+                Path(temp_dir),
+                allowed_extensions=VSMART_DOCUMENT_EXTENSIONS,
+            )
+            extractor = UniversalExtractor()
+            results = []
+            documents = []
+            for name in names:
+                path = Path(temp_dir) / name
+                extension = path.suffix.lower()
+                if extension in {".png", ".jpg", ".jpeg"}:
+                    results.append({
+                        "filename": name,
+                        "status": "ocr_required",
+                        "extracted_characters": 0,
+                        "message": "Image accepted, but local OCR is not configured; no text was extracted.",
+                    })
+                    continue
+                try:
+                    text = (
+                        PDFExtractor().extract_text_from_pdf(str(path))
+                        if extension == ".pdf"
+                        else extractor.extract_file(str(path))
+                    )
+                except Exception as exc:
+                    results.append({
+                        "filename": name,
+                        "status": "error",
+                        "extracted_characters": 0,
+                        "message": str(exc)[:300],
+                    })
+                    continue
+
+                if not text.strip():
+                    results.append({
+                        "filename": name,
+                        "status": "no_text",
+                        "extracted_characters": 0,
+                        "message": "No selectable text was found in this document.",
+                    })
+                    continue
+                documents.append((name, text[:200000]))
+                results.append({
+                    "filename": name,
+                    "status": "parsed",
+                    "extracted_characters": min(len(text), 200000),
+                })
+
+            suggestions, conflicts = merge_vsmart_input_suggestions(documents)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "files": results,
+        "suggested_inputs": suggestions,
+        "conflicts": conflicts,
+    }
+
+
+@app.post("/api/vsmart/analyze-documents")
+def analyze_vsmart_documents_endpoint(
+    files: List[UploadFile] = File(...),
+    confirmed_external_ai: bool = Form(False),
+    user: dict = Depends(current_user),
+):
+    """Run opt-in multimodal extraction; uploads are temporary and not case-persisted."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Choose at least one document.")
+    if not confirmed_external_ai:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm that these documents may be sent to your configured AI provider.",
+        )
+
+    settings = _user_settings(user)
+    provider = get_spec(settings.get("ai_provider")).id
+    _require_personal_key(user, provider)
+    try:
+        analysis = analyze_vsmart_documents(
+            files,
+            provider,
+            _user_api_key(user, provider),
+            settings.get(f"{provider}_model"),
+        )
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"{provider_label(provider)} document analysis failed: {str(exc)[:300]}",
+        ) from exc
+    return {"provider": provider_label(provider), **analysis}
+
+
+@app.post("/api/vsmart/catalog/preview")
+def preview_vsmart_catalog_import(
+    files: List[UploadFile] = File(...),
+    confirmed_external_ai: bool = Form(False),
+    user: dict = Depends(current_user),
+):
+    """Preview local spreadsheet rows and opt-in document extraction without persisting."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Choose at least one catalog file.")
+    if len(files) > 20:
+        raise HTTPException(status_code=400, detail="Preview at most 20 catalog files at a time.")
+    unsupported = [
+        Path(upload.filename or "").suffix.lower()
+        for upload in files
+        if Path(upload.filename or "").suffix.lower() not in CATALOG_UPLOAD_EXTENSIONS
+    ]
+    if unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported catalog file type: {unsupported[0] or 'missing extension'}.",
+        )
+
+    uses_ai = any(Path(upload.filename or "").suffix.lower() not in {".csv", ".xlsx", ".xlsm"} for upload in files)
+    provider = None
+    api_key = None
+    model = None
+    if uses_ai:
+        if not confirmed_external_ai:
+            raise HTTPException(
+                status_code=400,
+                detail="Confirm that document files may be sent to your configured AI provider.",
+            )
+        settings = _user_settings(user)
+        provider = get_spec(settings.get("ai_provider")).id
+        _require_personal_key(user, provider)
+        api_key = _user_api_key(user, provider)
+        model = settings.get(f"{provider}_model")
+
+    try:
+        with TemporaryDirectory(prefix="vsmart-catalog-preview-") as temp_dir:
+            temp_path = Path(temp_dir)
+            filenames = save_uploads(
+                files,
+                temp_path,
+                allowed_extensions=CATALOG_UPLOAD_EXTENSIONS,
+            )
+            records = []
+            file_results = []
+            warnings = []
+            for filename in filenames:
+                path = temp_path / filename
+                try:
+                    if path.suffix.lower() in {".csv", ".xlsx", ".xlsm"}:
+                        parsed = parse_catalog_spreadsheet(path)
+                        file_warnings = []
+                        status = "parsed"
+                    else:
+                        parsed, file_warnings = parse_catalog_document(
+                            path, provider, api_key, model
+                        )
+                        status = "parsed"
+                    records.extend(parsed)
+                    warnings.extend(file_warnings)
+                    file_results.append({
+                        "filename": filename,
+                        "status": status if parsed else "no_records",
+                        "record_count": len(parsed),
+                    })
+                except Exception as exc:
+                    file_results.append({
+                        "filename": filename,
+                        "status": "error",
+                        "record_count": 0,
+                        "message": str(exc)[:400],
+                    })
+            if len(records) > 500:
+                raise HTTPException(status_code=400, detail="This import produced more than 500 records.")
+            return {
+                "files": file_results,
+                "records": vsmart_catalog_store.mark_duplicates(records),
+                "warnings": warnings,
+                "provider": provider_label(provider) if provider else None,
+            }
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/vsmart/catalog")
+def save_vsmart_catalog_import(
+    files: List[UploadFile] = File(...),
+    records_json: str = Form(...),
+    user: dict = Depends(current_user),
+):
+    """Persist reviewed catalog records and retain their original source uploads."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Re-select the source files before saving.")
+    if len(files) > 20:
+        raise HTTPException(status_code=400, detail="Re-select at most 20 source files before saving.")
+    try:
+        submitted = json.loads(records_json)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Catalog records are not valid JSON.") from exc
+    if not isinstance(submitted, list) or not submitted or len(submitted) > 500:
+        raise HTTPException(status_code=400, detail="Select between 1 and 500 catalog records to save.")
+
+    try:
+        with TemporaryDirectory(prefix="vsmart-catalog-save-") as temp_dir:
+            temp_path = Path(temp_dir)
+            filenames = save_uploads(
+                files,
+                temp_path,
+                allowed_extensions=CATALOG_UPLOAD_EXTENSIONS,
+            )
+            source_paths = {name: temp_path / name for name in filenames}
+            validated = []
+            for index, value in enumerate(submitted):
+                if not isinstance(value, dict):
+                    raise HTTPException(status_code=400, detail=f"Catalog record {index + 1} is invalid.")
+                try:
+                    record = CatalogEvidenceRecord.model_validate(value)
+                except ValidationError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Catalog record {index + 1} has invalid fields: {str(exc)[:250]}",
+                    ) from exc
+                source_file = Path(str(value.get("source_file", ""))).name
+                if source_file not in source_paths:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Re-select the original source file '{source_file}' before saving.",
+                    )
+                if (
+                    not record.category.strip()
+                    or not record.item_name.strip()
+                    or not any(str(value).strip() for value in record.specifications.values())
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Catalog record {index + 1} needs a category, name, and at least one specification.",
+                    )
+                if len(record.specifications) > 100 or len(record.evidence) > 100:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Catalog record {index + 1} has too many specification fields.",
+                    )
+                if any(
+                    len(key) > 100 or len(value) > 2000
+                    for key, value in record.specifications.items()
+                ) or any(
+                    len(key) > 100 or len(value) > 1000
+                    for key, value in record.evidence.items()
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Catalog record {index + 1} contains a field that is too long.",
+                    )
+                validated.append({
+                    **record.model_dump(),
+                    "source_file": source_file,
+                    "source_row": value.get("source_row"),
+                    "source_sheet": str(value.get("source_sheet", ""))[:120],
+                })
+            try:
+                result = vsmart_catalog_store.add_records(
+                    validated,
+                    source_paths,
+                    user.get("username", "user"),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return result
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/vsmart/catalog")
+def list_vsmart_catalog(_user: dict = Depends(current_user)):
+    """List shared catalog records for any authenticated user."""
+    return {"records": vsmart_catalog_store.list_records()}
+
+
+@app.post("/api/vsmart/catalog/matches")
+def match_vsmart_catalog(
+    body: VSmartCatalogMatchRequest,
+    _user: dict = Depends(current_user),
+):
+    """Compare only explicitly supplied values and expose differences and unknowns."""
+    if len(body.specifications) > 100 or any(
+        len(key) > 100 or len(value) > 2000
+        for key, value in body.specifications.items()
+    ):
+        raise HTTPException(status_code=400, detail="Provide at most 100 specification values, each at most 2,000 characters.")
+    try:
+        return {
+            "matches": vsmart_catalog_store.matching_records(
+                body.category, body.specifications
+            )
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/vsmart/catalog/files/{file_id}")
+def download_vsmart_catalog_source(
+    file_id: str,
+    _user: dict = Depends(current_user),
+):
+    """Download a retained source document from the shared catalog."""
+    source = vsmart_catalog_store.source_file(file_id)
+    if source is None:
+        raise HTTPException(status_code=404, detail="Catalog source file not found.")
+    path, filename = source
+    return FileResponse(path, filename=filename, media_type="application/octet-stream")
+
+
+@app.delete("/api/vsmart/catalog/{record_id}")
+def delete_vsmart_catalog_record(
+    record_id: str,
+    _admin: dict = Depends(require_admin),
+):
+    """Allow catalog cleanup only by an administrator."""
+    try:
+        deleted = vsmart_catalog_store.delete_record(record_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Catalog record not found.")
+    return {"deleted": True}
+
+
+@app.post("/api/vsmart/cases")
+def create_vsmart_case(body: VSmartCaseCreate, user: dict = Depends(current_user)):
+    """Create an owner-scoped V-SMART procurement case."""
+    record = vsmart_store.create(
+        user.get("id", ""), user.get("username", "user"), body.inputs
+    )
+    if body.title.strip():
+        record = vsmart_store.update(
+            record["id"], user.get("id"), user.get("username", "user"),
+            {"title": body.title.strip()}, detail="Case title set.",
+        )
+    return record
+
+
+@app.get("/api/vsmart/cases")
+def list_vsmart_cases(user: dict = Depends(current_user)):
+    """List V-SMART cases visible to the authenticated user."""
+    return {"cases": vsmart_store.list(_owner_scope(user))}
+
+
+@app.get("/api/vsmart/cases/{case_id}")
+def get_vsmart_case(case_id: str, user: dict = Depends(current_user)):
+    """Return one V-SMART case within the caller's ownership scope."""
+    return _owned_vsmart_case(case_id, user)
+
+
+@app.put("/api/vsmart/cases/{case_id}")
+def update_vsmart_case(
+    case_id: str,
+    body: VSmartCaseUpdate,
+    user: dict = Depends(current_user),
+):
+    """Persist editable case inputs, RFQ text, bid records, and weights."""
+    current = _owned_vsmart_case(case_id, user)
+    changes = body.model_dump(exclude_unset=True, exclude_none=True)
+    if "title" in changes:
+        changes["title"] = changes["title"].strip()
+    if "weights" in changes:
+        weights = changes["weights"]
+        keys = {"technical", "price", "lead_time", "capability"}
+        if set(weights) != keys:
+            raise HTTPException(status_code=400, detail="Provide exactly the four configured scoring weights.")
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 for value in weights.values()):
+            raise HTTPException(status_code=400, detail="Scoring weights must be finite, non-negative percentages.")
+        if not math.isclose(sum(weights.values()), 100, abs_tol=0.001):
+            raise HTTPException(status_code=400, detail="Scoring weights must total 100%.")
+    if not changes:
+        return _owned_vsmart_case(case_id, user)
+    if "inputs" in changes:
+        changes["rfq_reviewed"] = {"reviewed": False}
+        if "rfq_text" not in changes:
+            changes["rfq_text"] = ""
+        changes["evaluation"] = None
+        changes["decision"] = None
+    elif "rfq_text" in changes and changes["rfq_text"] != current.get("rfq_text"):
+        changes["rfq_reviewed"] = {"reviewed": False}
+    elif "bids" in changes or "weights" in changes:
+        changes["evaluation"] = None
+        changes["decision"] = None
+    if "bids" in changes:
+        action = "bid_records_saved"
+        detail = "Bid records saved; previous evaluations were invalidated."
+    elif "rfq_text" in changes:
+        action = "rfq_draft_saved"
+        detail = "RFQ draft saved; no external dispatch occurred."
+    elif "inputs" in changes:
+        action = "engineering_inputs_saved"
+        detail = "Engineering inputs saved; previous RFQ review and evaluation were invalidated."
+    else:
+        action = "case_updated"
+        detail = "V-SMART case configuration saved."
+    record = vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        changes, action=action, detail=detail,
+    )
+    return record
+
+
+@app.post("/api/vsmart/cases/{case_id}/validate")
+def validate_vsmart_case(case_id: str, user: dict = Depends(current_user)):
+    """Record input completeness checks without asserting standards compliance."""
+    record = _owned_vsmart_case(case_id, user)
+    errors = validate_case_inputs(record.get("inputs") or {})
+    updated = vsmart_store.append_event(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        "engineering_inputs_validated",
+        "Basic input completeness and consistency checks completed.",
+        status="incomplete" if errors else "input_checks_passed",
+        issues=errors,
+        rule_set="input-checks-only-v1",
+    )
+    return {
+        "case": updated,
+        "status": "incomplete" if errors else "input_checks_passed",
+        "issues": errors,
+        "standards_status": "not_evaluated_no_approved_rule_dataset",
+    }
+
+
+@app.post("/api/vsmart/cases/{case_id}/rfq-review")
+def review_vsmart_rfq(
+    case_id: str,
+    body: VSmartRfqReviewRequest,
+    user: dict = Depends(current_user),
+):
+    """Record a user's RFQ review; this endpoint never sends an email."""
+    record = _owned_vsmart_case(case_id, user)
+    if body.reviewed:
+        if not str(record.get("rfq_text") or "").strip():
+            raise HTTPException(status_code=409, detail="Save an RFQ draft before recording a review.")
+        errors = validate_case_inputs(record.get("inputs") or {})
+        if errors:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "Resolve input issues before recording the review.", "issues": errors},
+            )
+        review = {
+            "reviewed": True,
+            "reviewer": user.get("username", "user"),
+            "reviewed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "note": body.note.strip(),
+        }
+        action = "rfq_review_recorded"
+        detail = "User recorded review of the RFQ draft; no external dispatch occurred."
+    else:
+        review = {"reviewed": False}
+        action = "rfq_review_cleared"
+        detail = "RFQ draft review status cleared."
+    return vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"rfq_reviewed": review}, action=action, detail=detail,
+    )
+
+
+@app.post("/api/vsmart/cases/{case_id}/discover")
+def discover_vsmart_suppliers(
+    case_id: str,
+    body: VSmartDiscoveryRequest,
+    user: dict = Depends(current_user),
+):
+    """Search suppliers using only a query explicitly confirmed by the user."""
+    record = _owned_vsmart_case(case_id, user)
+    if not body.confirmed_external_search:
+        raise HTTPException(status_code=400, detail="Confirm the query may be sent to the configured external search provider.")
+    if not (record.get("rfq_reviewed") or {}).get("reviewed"):
+        raise HTTPException(status_code=409, detail="Review the RFQ draft before starting supplier discovery.")
+    settings = _user_settings(user)
+    provider = (
+        get_spec(settings.get("ai_provider")).id
+        if settings.get("supplier_search_provider", True)
+        else "gemini"
+    )
+    _require_personal_key(user, provider)
+    try:
+        finder = SupplierFinder(
+            provider=provider,
+            model=settings.get(f"{provider}_model"),
+            api_key=_user_api_key(user, provider),
+        )
+        found, backend = finder.find_for_item({
+            "item_name": body.query.strip(),
+            "description": "",
+        })
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Supplier discovery failed: {str(exc)[:300]}") from exc
+
+    candidates = []
+    for supplier in found:
+        candidates.append({
+            **supplier,
+            "verification_status": "unverified",
+            "discovered_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "search_query": body.query.strip(),
+            "search_backend": backend,
+        })
+    current = record.get("suppliers") or []
+    known = {
+        (str(row.get("website") or "").lower().rstrip("/") or
+         str(row.get("company_name") or "").strip().lower())
+        for row in current
+    }
+    merged = list(current)
+    for candidate in candidates:
+        key = str(candidate.get("website") or "").lower().rstrip("/") or str(candidate.get("company_name") or "").strip().lower()
+        if key and key not in known:
+            known.add(key)
+            merged.append(candidate)
+    updated = vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"discovery_query": body.query.strip(), "suppliers": merged},
+        action="supplier_discovery_completed",
+        detail=f"Supplier discovery returned {len(candidates)} candidate(s); candidates remain unverified.",
+    )
+    return {"case": updated, "results": candidates, "backend": backend}
+
+
+@app.post("/api/vsmart/cases/{case_id}/suppliers/{supplier_index}/review")
+def review_vsmart_supplier(
+    case_id: str,
+    supplier_index: int,
+    body: VSmartSupplierReviewRequest,
+    user: dict = Depends(current_user),
+):
+    """Record a user's source review of a discovered supplier candidate."""
+    record = _owned_vsmart_case(case_id, user)
+    suppliers = list(record.get("suppliers") or [])
+    if supplier_index < 0 or supplier_index >= len(suppliers):
+        raise HTTPException(status_code=404, detail="Supplier candidate not found.")
+    supplier = dict(suppliers[supplier_index])
+    if not supplier.get("source"):
+        raise HTTPException(status_code=409, detail="Candidate has no source evidence to review.")
+    supplier.update({
+        "verification_status": body.verification_status,
+        "verified_by": user.get("username", "user"),
+        "verified_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "review_note": body.note.strip(),
+    })
+    suppliers[supplier_index] = supplier
+    return vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"suppliers": suppliers},
+        action="supplier_candidate_reviewed",
+        detail=f"Supplier candidate '{supplier.get('company_name') or supplier.get('website')}' marked {body.verification_status}.",
+    )
+
+
+@app.post("/api/vsmart/cases/{case_id}/quotes")
+async def upload_vsmart_quote(
+    case_id: str,
+    file: UploadFile = File(...),
+    user: dict = Depends(current_user),
+):
+    """Store a supplier quote securely for local extraction and human review."""
+    record = _owned_vsmart_case(case_id, user)
+    try:
+        names = save_uploads(
+            [file],
+            vsmart_store.quote_directory(case_id),
+            allowed_extensions=QUOTE_EXTENSIONS,
+        )
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    quote = {
+        "id": uuid.uuid4().hex,
+        "filename": names[0],
+        "uploaded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "extraction_status": "not_started",
+        "extracted_text": "",
+        "suggested_fields": {},
+        "reviewed_fields": {},
+        "review_status": "needs_review",
+    }
+    quotes = list(record.get("quotes") or []) + [quote]
+    updated = vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"quotes": quotes},
+        action="quote_uploaded",
+        detail=f"Quotation document '{names[0]}' uploaded for local extraction.",
+    )
+    return updated
+
+
+@app.post("/api/vsmart/cases/{case_id}/quotes/{quote_id}/extract")
+def extract_vsmart_quote(
+    case_id: str,
+    quote_id: str,
+    user: dict = Depends(current_user),
+):
+    """Extract quote text locally and suggest explicitly labelled fields."""
+    record = _owned_vsmart_case(case_id, user)
+    quote = next((row for row in record.get("quotes") or [] if row.get("id") == quote_id), None)
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Quote not found.")
+    path = vsmart_store.quote_path(case_id, quote["filename"])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Stored quote file is missing.")
+    try:
+        if path.suffix.lower() == ".pdf" and fitz is not None:
+            doc = fitz.open(str(path))
+            pages = [f"[Page {index + 1}]\n{page.get_text()}" for index, page in enumerate(doc)]
+            extracted = "\n\n".join(page for page in pages if page.strip())
+        else:
+            extracted = UniversalExtractor().extract_file(str(path))
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not extract quote text: {str(exc)[:300]}") from exc
+    if not extracted.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="No selectable text was extracted. Scanned/image-only documents need OCR before review.",
+        )
+    truncated = len(extracted) > 120000
+    extracted = extracted[:120000]
+    quote = {
+        **quote,
+        "extraction_status": "extracted_truncated" if truncated else "extracted",
+        "extracted_text": extracted,
+        "suggested_fields": _quote_suggestions(extracted),
+        "extracted_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "review_status": "needs_review",
+    }
+    quotes = [quote if row.get("id") == quote_id else row for row in record.get("quotes") or []]
+    return vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"quotes": quotes},
+        action="quote_text_extracted",
+        detail=f"Local text extraction completed for '{quote['filename']}'; all suggestions require human verification.",
+    )
+
+
+@app.get("/api/vsmart/cases/{case_id}/quotes/{quote_id}/file")
+def download_vsmart_quote(
+    case_id: str,
+    quote_id: str,
+    user: dict = Depends(current_user),
+):
+    """Download a stored quotation after enforcing case ownership."""
+    record = _owned_vsmart_case(case_id, user)
+    quote = next((row for row in record.get("quotes") or [] if row.get("id") == quote_id), None)
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Quote not found.")
+    path = vsmart_store.quote_path(case_id, quote["filename"])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Stored quote file is missing.")
+    return FileResponse(path, filename=quote["filename"])
+
+
+@app.put("/api/vsmart/cases/{case_id}/quotes/{quote_id}/review")
+def review_vsmart_quote(
+    case_id: str,
+    quote_id: str,
+    body: VSmartQuoteReviewRequest,
+    user: dict = Depends(current_user),
+):
+    """Save reviewer-corrected quote fields and verification status."""
+    record = _owned_vsmart_case(case_id, user)
+    quote = next((row for row in record.get("quotes") or [] if row.get("id") == quote_id), None)
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Quote not found.")
+    fields = {key: value for key, value in body.fields.items() if isinstance(value, (str, int, float, bool, type(None)))}
+    if body.reviewed:
+        missing = [
+            label for key, label in (
+                ("vendor", "vendor"),
+                ("currency", "currency"),
+                ("unit_price", "unit price"),
+                ("lead_time_weeks", "lead time"),
+            )
+            if not str(fields.get(key) or "").strip()
+        ]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Review requires {', '.join(missing)}.")
+        try:
+            if float(fields["unit_price"]) <= 0 or float(fields["lead_time_weeks"]) <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Reviewed unit price and lead time must be positive numbers.")
+    quote = {
+        **quote,
+        "reviewed_fields": fields,
+        "review_status": "reviewed" if body.reviewed else "needs_review",
+        "reviewed_by": user.get("username", "user") if body.reviewed else None,
+        "reviewed_at": datetime.now().astimezone().isoformat(timespec="seconds") if body.reviewed else None,
+    }
+    quotes = [quote if row.get("id") == quote_id else row for row in record.get("quotes") or []]
+    return vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"quotes": quotes},
+        action="quote_reviewed" if body.reviewed else "quote_review_updated",
+        detail=f"Reviewer {'confirmed' if body.reviewed else 'updated'} fields for '{quote['filename']}'.",
+    )
+
+
+@app.post("/api/vsmart/cases/{case_id}/evaluate")
+def evaluate_vsmart_case(
+    case_id: str,
+    body: VSmartEvaluationRequest,
+    user: dict = Depends(current_user),
+):
+    """Evaluate current bid records with explicit mandatory gates and weights."""
+    record = _owned_vsmart_case(case_id, user)
+    try:
+        evaluation = evaluate_bids(record.get("bids") or [], body.weights)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"weights": evaluation["weights"], "evaluation": evaluation},
+        action="bid_evaluation_calculated",
+        detail=f"Weighted bid comparison calculated using criteria version {evaluation['criteria_version']}; recommendation requires human review.",
+    )
+
+
+@app.post("/api/vsmart/cases/{case_id}/recommendation-review")
+def review_vsmart_recommendation(
+    case_id: str,
+    body: VSmartRecommendationReview,
+    user: dict = Depends(current_user),
+):
+    """Record a human review of the recommendation, not a formal award."""
+    record = _owned_vsmart_case(case_id, user)
+    evaluation = record.get("evaluation") or {}
+    if not evaluation.get("recommendation"):
+        raise HTTPException(status_code=409, detail="Calculate an evaluation with at least one eligible bid first.")
+    decision = {
+        "outcome": body.outcome,
+        "rationale": body.rationale.strip(),
+        "reviewer": user.get("username", "user"),
+        "reviewed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "is_formal_award": False,
+    }
+    return vsmart_store.update(
+        case_id, _owner_scope(user), user.get("username", "user"),
+        {"decision": decision},
+        action="recommendation_review_recorded",
+        detail=f"Human review recorded as '{body.outcome}'; this does not constitute a formal award.",
+    )
+
+
 @app.post("/api/jobs")
 async def create_job(
     files: List[UploadFile] = File(...),
@@ -634,11 +1538,104 @@ def save_email_draft(
     _owned_job(job_id, user)
     try:
         job = job_manager.save_email_draft(
-            job_id, body.model_dump(), actor=user.get("username")
+            job_id, body.model_dump(exclude_unset=True), actor=user.get("username")
         )
     except JobEditError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e))
     return job.to_dict()
+
+
+@app.post("/api/jobs/{job_id}/email-draft/attachments/download")
+def download_email_attachments(
+    job_id: str,
+    body: EmailAttachmentZipRequest,
+    user: dict = Depends(current_user),
+):
+    """Download currently selected email draft documents as a ZIP package."""
+    _owned_job(job_id, user)
+    archive = job_manager.email_attachment_zip(job_id, body.selected_attachments)
+    if archive is None:
+        raise HTTPException(status_code=404, detail="No selected attachment files are available.")
+    return StreamingResponse(
+        io.BytesIO(archive),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="rfq_email_attachments_{job_id}.zip"',
+        },
+    )
+
+
+@app.post("/api/email-composer/attachments/package")
+async def package_composer_attachments(
+    files: List[UploadFile] = File(...),
+    user: dict = Depends(current_user),
+):
+    """Package validated local composer files without persisting them."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Select at least one attachment.")
+    try:
+        archive = build_attachment_zip(files)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return StreamingResponse(
+        io.BytesIO(archive),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="rfq_attachments.zip"'},
+    )
+
+
+@app.post("/api/email-composer/parse-delivery-address")
+def parse_email_composer_delivery_address(
+    files: List[UploadFile] = File(...),
+    user: dict = Depends(current_user),
+):
+    """Extract the ITB delivery address from uploaded composer documents."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Select at least one tender document.")
+    try:
+        with TemporaryDirectory(prefix="email-composer-parse-") as temp_dir:
+            names = save_uploads(
+                files,
+                Path(temp_dir),
+                allowed_extensions=COMPOSER_ATTACHMENT_EXTENSIONS,
+            )
+            universal = UniversalExtractor()
+            pdf = PDFExtractor()
+            contents = []
+            image_paths = []
+            image_dir = Path(temp_dir) / "rendered"
+            image_dir.mkdir()
+            for name in names:
+                path = Path(temp_dir) / name
+                if path.suffix.lower() == ".pdf":
+                    text = pdf.extract_text_from_pdf(str(path))
+                    if fitz is not None and len(image_paths) < 12:
+                        image_paths.extend(pdf.render_scanned_pages(
+                            str(path),
+                            str(image_dir),
+                            max_pages=12 - len(image_paths),
+                        ))
+                else:
+                    text = universal.extract_file(str(path))
+                if text.strip():
+                    contents.append(text.strip())
+            if not contents and not image_paths:
+                return {"delivery_address": None}
+
+            from processors.ai_processor import AIProcessor
+
+            per_file_limit = max(1000, AIProcessor.MAX_CHARS_PER_CHUNK // max(1, len(contents)))
+            combined = "\n\n".join(text[:per_file_limit] for text in contents)
+            parsed = AIProcessor().classify(combined, image_paths=image_paths)
+            address = (parsed.get("meta") or {}).get("delivery_location")
+            return {"delivery_address": address or None}
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not extract delivery address from the tender documents: {exc}",
+        ) from exc
 
 
 @app.patch("/api/jobs/{job_id}/items/{index}")
@@ -804,18 +1801,9 @@ def download(job_id: str, user: dict = Depends(current_user)):
 
 # --------------------------------------------------------------- supplier list
 @app.get("/api/suppliers")
-def list_suppliers(scope: str = "mine", user: dict = Depends(current_user)):
-    """Return curated suppliers. ``scope=mine`` (default) is your own list (plus
-    shared entries); ``scope=all`` shows every user's suppliers (admin only),
-    marked with an ``owner`` so the UI can lock the ones you do not own.
-    """
-    if scope == "all" and user.get("role") != "admin":
-        raise HTTPException(
-            status_code=403,
-            detail="Admin privileges are required to view every user's suppliers.",
-        )
-    scope = "all" if scope == "all" else "mine"
-    return {"suppliers": supplier_store.list(owner=user.get("id"), scope=scope)}
+def list_suppliers(_user: dict = Depends(current_user)):
+    """Return the shared master directory to every signed-in user."""
+    return {"suppliers": supplier_store.list()}
 
 
 @app.post("/api/suppliers")

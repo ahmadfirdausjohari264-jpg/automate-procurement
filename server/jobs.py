@@ -5,6 +5,7 @@ import threading
 import traceback
 import uuid
 import zipfile
+import io
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -12,7 +13,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .history import history_store
-from .email_drafts import build_email_draft
+from .email_drafts import build_email_draft, sync_attachment_references
+from .email_sanitizer import sanitize_email_text
 from .pipeline import rebuild_artifacts, run_pipeline
 from .upload_guard import ALLOWED_EXTENSIONS, UploadValidationError, save_uploads
 
@@ -536,6 +538,11 @@ class JobManager:
             mode = values.get("mode", job.email_draft.get("mode", "scratch"))
             if mode not in {"scratch", "pipeline"}:
                 raise JobEditError("Email draft mode must be 'scratch' or 'pipeline'.", 400)
+            template_format = values.get(
+                "template_format", job.email_draft.get("template_format", "formal")
+            )
+            if template_format not in {"formal", "custom"}:
+                raise JobEditError("Email template format is invalid.", 400)
 
             draft = dict(job.email_draft)
             selected = list(dict.fromkeys(values.get("selected_attachments") or []))
@@ -551,11 +558,41 @@ class JobManager:
                 "cc": values.get("cc", ""),
                 "bcc": values.get("bcc", ""),
                 "mode": mode,
-                "subject": values.get("subject", ""),
-                "body": values.get("body", ""),
+                "subject": sanitize_email_text(values.get("subject", "")),
+                "body": sanitize_email_text(values.get("body", "")),
+                "template_format": template_format,
                 "selected_attachments": selected,
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
             }
+            if "custom_template" in values:
+                updates["custom_template"] = sanitize_email_text(
+                    values.get("custom_template") or ""
+                )
+            for key in (
+                "composer_line_items",
+                "composer_requirements",
+                "composer_excluded_supplier_ids",
+            ):
+                if key in values:
+                    value = values[key] or []
+                    updates[key] = (
+                        list(dict.fromkeys(value))[:100]
+                        if key == "composer_excluded_supplier_ids"
+                        else value
+                    )
+            if "composer_file_delivery_address" in values:
+                updates["composer_file_delivery_address"] = (
+                    values.get("composer_file_delivery_address") or ""
+                )[:5000]
+            if isinstance(values.get("summary"), dict):
+                summary = dict(draft.get("summary") or {})
+                summary.update(values["summary"])
+                updates["summary"] = summary
+            updates["body"] = sync_attachment_references(
+                updates["body"],
+                draft.get("available_attachments") or [],
+                selected,
+            )
             changed = any(draft.get(key) != value for key, value in updates.items()
                           if key != "updated_at")
             draft.update(updates)
@@ -682,6 +719,57 @@ class JobManager:
             except Exception:
                 return None
         return zip_path
+
+    def email_attachment_zip(self, job_id: str, selected_ids: List[str]) -> Optional[bytes]:
+        """Bundle selected email draft documents into a ZIP byte archive."""
+        job = self.get(job_id)
+        if job is None or not job.email_draft:
+            return None
+
+        draft = job.email_draft
+        options = {
+            item.get("id"): item
+            for item in (draft.get("available_attachments") or [])
+            if item.get("id")
+        }
+        buffer = io.BytesIO()
+        added_names = set()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for attachment_id in dict.fromkeys(selected_ids):
+                option = options.get(attachment_id)
+                if not option:
+                    continue
+
+                kind = option.get("kind")
+                name = option.get("name") or attachment_id
+                source = None
+                if kind == "specification":
+                    if job.output_path:
+                        source = Path(job.output_path)
+                    else:
+                        source = WORKSPACE_ROOT / job_id / "specification_sheet.docx"
+                elif kind == "uploaded":
+                    source = WORKSPACE_ROOT / job_id / "email_attachments" / name
+                elif kind == "source":
+                    source = UPLOAD_ROOT / job_id / name
+
+                if not source or not source.is_file():
+                    continue
+
+                arcname = name
+                if kind == "specification" and not str(name).lower().endswith(".docx"):
+                    arcname = f"{name}.docx"
+                base = Path(arcname).name
+                if base in added_names:
+                    stem = Path(base).stem
+                    suffix = Path(base).suffix
+                    base = f"{stem}-{len(added_names)}{suffix}"
+                added_names.add(base)
+                archive.write(source, arcname=base)
+
+        if not added_names:
+            return None
+        return buffer.getvalue()
 
     def _update(self, job: Job, log: Optional[str] = None, **fields):
         """Thread-safely set job fields and optionally append a timestamped log."""

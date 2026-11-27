@@ -81,7 +81,11 @@ def _render_pdf_pages(path: Path, temp_path: Path, page_limit: int) -> List[Path
     return rendered
 
 
-def _extract_parts(paths: List[Path], temp_path: Path):
+def _extract_parts(
+    paths: List[Path],
+    temp_path: Path,
+    max_text_chars: int = MAX_TEXT_CHARS,
+):
     office = OfficeExtractor()
     pdf = PDFExtractor()
     parts = []
@@ -112,9 +116,9 @@ def _extract_parts(paths: List[Path], temp_path: Path):
             raise ValueError(f"Unsupported file type: {path.suffix}")
 
         text_size += len(content)
-        if text_size > MAX_TEXT_CHARS:
+        if text_size > max_text_chars:
             raise ValueError(
-                f"Extracted text exceeds {MAX_TEXT_CHARS:,} characters. Split the files into smaller uploads."
+                f"Extracted text exceeds {max_text_chars:,} characters. Split the files into smaller uploads."
             )
         if content.strip():
             parts.append(f"FILE: {path.name}\n{content}")
