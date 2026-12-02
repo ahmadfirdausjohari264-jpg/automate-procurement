@@ -22,13 +22,19 @@ import type {
 
 const BASE = "/api";
 
+export type AssistantMessage = { role: "user" | "assistant"; text: string };
+
 /**
  * fetch wrapper that includes cookies and turns a 401 into a typed error so the
  * app can drop back to the login screen.
  */
-async function request(input: string, init: RequestInit = {}): Promise<Response> {
+async function request(
+  input: string,
+  init: RequestInit = {},
+  throwOnUnauthorized = true,
+): Promise<Response> {
   const res = await fetch(input, { credentials: "include", ...init });
-  if (res.status === 401) {
+  if (res.status === 401 && throwOnUnauthorized) {
     throw new AuthError("Not authenticated");
   }
   return res;
@@ -54,6 +60,19 @@ async function vsmartJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(typeof detail === "string" && detail ? detail : `V-SMART request failed (${res.status})`);
   }
   return (await res.json()) as T;
+}
+
+export async function sendAssistantChat(messages: AssistantMessage[], signal: AbortSignal): Promise<string> {
+  const result = await vsmartJson<{ reply: string }>("/assistant/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+    signal,
+  });
+  if (typeof result.reply !== "string" || !result.reply.trim()) {
+    throw new Error("Gemini returned an invalid response. Please try again.");
+  }
+  return result.reply;
 }
 
 export async function listVSmartCases(): Promise<VSmartCase[]> {
@@ -299,7 +318,22 @@ export async function createJob(files: File[], opts: CreateJobOptions = {}): Pro
 export async function getJob(id: string): Promise<Job> {
   const res = await request(`${BASE}/jobs/${id}`);
   if (!res.ok) {
-    throw new Error(`Failed to fetch job (${res.status})`);
+    throw historyRequestError(res, "fetch job");
+  }
+  return (await res.json()) as Job;
+}
+
+export async function retryInterruptedJob(id: string): Promise<Job> {
+  const res = await request(`${BASE}/jobs/${id}/retry`, { method: "POST" });
+  if (!res.ok) {
+    const raw = await res.text();
+    let detail = raw;
+    try {
+      detail = JSON.parse(raw).detail || raw;
+    } catch {
+      // Plain-text error body.
+    }
+    throw new Error(detail || `Could not retry the run (${res.status})`);
   }
   return (await res.json()) as Job;
 }
@@ -367,6 +401,11 @@ export async function saveEmailDraft(id: string, draft: EmailDraftUpdate): Promi
     throw new Error(detail || `Failed to save email draft (${res.status})`);
   }
   return (await res.json()) as Job;
+}
+
+/** Build the download URL for one available email attachment. */
+export function emailAttachmentUrl(id: string, attachmentId: string): string {
+  return `${BASE}/jobs/${encodeURIComponent(id)}/email-draft/attachments/file?attachment_id=${encodeURIComponent(attachmentId)}`;
 }
 
 /** Download currently selected email attachments as a ZIP package. */
@@ -562,11 +601,17 @@ export async function getQuotaStatus(): Promise<QuotaStatus> {
   return (await res.json()) as QuotaStatus;
 }
 
+function historyRequestError(response: Response, action: string): Error {
+  return new Error(response.status === 503
+    ? "History storage failed. Check server logs and available storage before retrying."
+    : `Failed to ${action} (${response.status})`);
+}
+
 /** Fetch the saved history of finished ITB runs (newest first). */
 export async function listHistory(): Promise<HistoryItem[]> {
   const res = await request(`${BASE}/history`);
   if (!res.ok) {
-    throw new Error(`Failed to load history (${res.status})`);
+    throw historyRequestError(res, "load history");
   }
   const data = (await res.json()) as { jobs: HistoryItem[] };
   return data.jobs ?? [];
@@ -576,7 +621,7 @@ export async function listHistory(): Promise<HistoryItem[]> {
 export async function deleteHistory(id: string): Promise<void> {
   const res = await request(`${BASE}/history/${id}`, { method: "DELETE" });
   if (!res.ok) {
-    throw new Error(`Failed to delete history entry (${res.status})`);
+    throw historyRequestError(res, "delete history entry");
   }
 }
 
@@ -588,7 +633,7 @@ export async function renameHistory(id: string, title: string): Promise<HistoryI
     body: JSON.stringify({ title }),
   });
   if (!res.ok) {
-    throw new Error(`Failed to rename history entry (${res.status})`);
+    throw historyRequestError(res, "rename history entry");
   }
   return (await res.json()) as HistoryItem;
 }
@@ -597,7 +642,7 @@ export async function renameHistory(id: string, title: string): Promise<HistoryI
 export async function listAllHistory(): Promise<AdminHistoryOwner[]> {
   const res = await request(`${BASE}/admin/history`);
   if (!res.ok) {
-    throw new Error(`Failed to load user history (${res.status})`);
+    throw historyRequestError(res, "load user history");
   }
   const data = (await res.json()) as { owners: AdminHistoryOwner[] };
   return data.owners ?? [];
@@ -680,35 +725,54 @@ export async function parseSupplierFiles(files: File[]): Promise<SupplierDraft[]
 
 /* --------------------------------------------------------------- auth */
 
+export type AuthSession = { user: AuthUser; expires_at: number };
+
 /** Sign in with a username/password; sets the session cookie on success. */
-export async function login(username: string, password: string): Promise<AuthUser> {
-  const res = await request(`${BASE}/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
-  });
+export async function login(username: string, password: string): Promise<AuthSession> {
+  const res = await request(
+    `${BASE}/auth/login`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+      signal: AbortSignal.timeout(10000),
+    },
+    false,
+  );
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(detail || `Login failed (${res.status})`);
   }
-  const data = (await res.json()) as { user: AuthUser };
-  return data.user;
+  return (await res.json()) as AuthSession;
+}
+
+export async function register(username: string, password: string, confirmPassword: string): Promise<void> {
+  const res = await request(`${BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password, confirm_password: confirmPassword }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    const data = await res.json() as { detail?: string };
+    throw new Error(typeof data.detail === "string" ? data.detail : `Registration failed (${res.status})`);
+  }
 }
 
 /** Clear the session cookie. */
 export async function logout(): Promise<void> {
-  await request(`${BASE}/auth/logout`, { method: "POST" });
+  const res = await request(`${BASE}/auth/logout`, { method: "POST", signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error(`Sign-out failed (${res.status})`);
 }
 
 /** Return the current user, or null when not signed in. */
-export async function getCurrentUser(): Promise<AuthUser | null> {
+export async function getCurrentUser(): Promise<AuthSession | null> {
   try {
     // Fail fast: a stalled backend must not leave the app on "checking session".
     const signal = AbortSignal.timeout(8000);
     const res = await request(`${BASE}/auth/me`, { signal });
     if (!res.ok) return null;
-    const data = (await res.json()) as { user: AuthUser };
-    return data.user;
+    return (await res.json()) as AuthSession;
   } catch {
     return null;
   }

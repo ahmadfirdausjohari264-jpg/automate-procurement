@@ -3,6 +3,27 @@ import { listSuppliers } from "../api";
 import { isSupportedItbFile, ITB_FILE_ACCEPT } from "../itbFiles";
 import type { HistoryItem, Job, SavedSupplier } from "../types";
 
+function AnimatedCount({ value, visible }: { value: number; visible: boolean }) {
+  const [displayed, setDisplayed] = useState(value);
+  useEffect(() => {
+    if (!visible || value === 0 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setDisplayed(value);
+      return;
+    }
+    let frame = 0;
+    let start: number | null = null;
+    const tick = (now: number) => {
+      if (start === null) start = now;
+      const progress = Math.min(1, (now - start) / 650);
+      setDisplayed(Math.round(value * (1 - (1 - progress) ** 3)));
+      if (progress < 1) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [value, visible]);
+  return <span aria-label={String(value)}>{displayed}</span>;
+}
+
 function relativeTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
@@ -16,6 +37,7 @@ function relativeTime(iso: string): string {
 }
 
 function ActivityChart({ history }: { history: HistoryItem[] }) {
+  const [activeDay, setActiveDay] = useState<number | null>(null);
   const today = new Date();
   today.setUTCHours(0, 0, 0, 0);
   const days = Array.from({ length: 7 }, (_, index) => {
@@ -28,38 +50,57 @@ function ActivityChart({ history }: { history: HistoryItem[] }) {
     return history.filter((item) => item.created_at.slice(0, 10) === key).length;
   });
   const peak = Math.max(...counts, 1);
-  const points = counts.map((count, index) => `${8 + (index * 284) / 6},${52 - (count / peak) * 42}`);
+  const points = counts.map((count, index) => ({ x: 8 + (index * 284) / 6, y: 52 - (count / peak) * 42 }));
   const hasActivity = counts.some((count) => count > 0);
-  const line = hasActivity ? `M ${points.join(" L ")}` : "";
+  const line = hasActivity
+    ? points.slice(1).reduce((path, point, index) => {
+      const previous = points[index];
+      const middle = (previous.x + point.x) / 2;
+      return `${path} C ${middle},${previous.y} ${middle},${point.y} ${point.x},${point.y}`;
+    }, `M ${points[0].x},${points[0].y}`)
+    : "";
   const area = hasActivity ? `${line} L 292,58 L 8,58 Z` : "";
 
   return (
-    <svg viewBox="0 0 300 76" className="h-[72px] w-full" role="img" aria-label="JobList runs per day over the last seven days">
-      <defs>
-        <linearGradient id="activity-fill" x1="0" x2="0" y1="0" y2="1">
-          <stop offset="0%" stopColor="#E63946" stopOpacity=".24" />
-          <stop offset="100%" stopColor="#E63946" stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      <path d="M 8,58 H 292" stroke="#262933" strokeWidth="1" />
-      {line && <path d={area} fill="url(#activity-fill)" />}
-      {line && <path d={line} fill="none" stroke="#E63946" strokeWidth="2" vectorEffect="non-scaling-stroke" />}
-      {hasActivity ? points.map((point, index) => {
-        const [cx, cy] = point.split(",");
-        return (
-          <g key={days[index].toISOString()}>
-            <circle cx={cx} cy={cy} r="2.2" fill="#E63946" stroke="#0D0E12" strokeWidth="1.5" />
-            <text x={cx} y="72" textAnchor="middle" fill="#AAB0BF" fontSize="6" fontFamily="monospace">
-              {days[index].toLocaleDateString(undefined, { weekday: "narrow", timeZone: "UTC" })}
-            </text>
-          </g>
-        );
-      }) : (
-        <text x="150" y="34" textAnchor="middle" fill="#AAB0BF" fontSize="8" fontFamily="monospace">
-          No recent JobList activity
-        </text>
+    <div className="relative" role="group" aria-label="JobList runs per day over the last seven days">
+      <svg viewBox="0 0 300 76" className="h-[72px] w-full" aria-label="Seven-day activity chart">
+        <defs>
+          <linearGradient id="activity-fill" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0%" stopColor="#f43f5e" stopOpacity=".24" />
+            <stop offset="100%" stopColor="#f43f5e" stopOpacity="0" />
+          </linearGradient>
+          <linearGradient id="activity-line" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0%" stopColor="#e11d48" /><stop offset="100%" stopColor="#fb7185" />
+          </linearGradient>
+        </defs>
+        <path d="M 8,58 H 292" stroke="var(--color-ink-700)" strokeWidth="1" />
+        {line && <path d={area} fill="url(#activity-fill)" />}
+        {line && <path d={line} fill="none" stroke="url(#activity-line)" strokeWidth="2" vectorEffect="non-scaling-stroke" className="activity-glow" />}
+        {hasActivity ? points.map((point, index) => {
+          const label = `${days[index].toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" })}: ${counts[index]} ${counts[index] === 1 ? "run" : "runs"}`;
+          return (
+            <g key={days[index].toISOString()}>
+              <circle cx={point.x} cy={point.y} r={activeDay === index ? 4 : 2.5} fill="#f43f5e" stroke="var(--color-ink-950)" strokeWidth="1.5" className="activity-glow transition-all duration-200" />
+              <circle cx={point.x} cy={point.y} r="9" fill="transparent" tabIndex={0} role="img" aria-label={label}
+                onMouseEnter={() => setActiveDay(index)} onMouseLeave={() => setActiveDay(null)}
+                onFocus={() => setActiveDay(index)} onBlur={() => setActiveDay(null)} />
+              <text x={point.x} y="72" textAnchor="middle" fill="var(--color-paper-200)" fontSize="6" fontFamily="monospace">
+                {days[index].toLocaleDateString(undefined, { weekday: "narrow", timeZone: "UTC" })}
+              </text>
+            </g>
+          );
+        }) : (
+          <text x="150" y="34" textAnchor="middle" fill="var(--color-paper-200)" fontSize="8" fontFamily="monospace">
+            No recent JobList activity
+          </text>
+        )}
+      </svg>
+      {hasActivity && activeDay !== null && (
+        <div role="tooltip" className="pointer-events-none absolute left-1/2 top-0 -translate-x-1/2 rounded-md border border-ink-700 bg-ink-900 px-2 py-1 font-mono text-[10px] text-paper-50 shadow-sm">
+          {days[activeDay].toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" })}: {counts[activeDay]} {counts[activeDay] === 1 ? "run" : "runs"}
+        </div>
       )}
-    </svg>
+    </div>
   );
 }
 
@@ -111,7 +152,7 @@ function readAttendance(storageKey: string): AttendanceState {
   return { date: today, clockInAt: null, elapsedMs: 0 };
 }
 
-function AttendanceBanner({ storageKey }: { storageKey: string }) {
+function AttendanceBanner({ storageKey, visible }: { storageKey: string; visible: boolean }) {
   const [attendance, setAttendance] = useState(() => readAttendance(storageKey));
   const [now, setNow] = useState(() => Date.now());
   const clockInAt = attendance.clockInAt;
@@ -125,9 +166,11 @@ function AttendanceBanner({ storageKey }: { storageKey: string }) {
   });
 
   useEffect(() => {
+    if (!visible) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [visible]);
 
   useEffect(() => {
     localStorage.setItem(storageKey, JSON.stringify(attendance));
@@ -156,29 +199,31 @@ function AttendanceBanner({ storageKey }: { storageKey: string }) {
   return (
     <section
       aria-label="Time tracking and attendance"
-      className="relative mb-5 overflow-hidden rounded-2xl border border-ink-700 bg-[#16181E]/90 p-4 shadow-2xl shadow-black/20 backdrop-blur-xl sm:p-5"
+      className="functional-card functional-red workspace-card relative mb-5 overflow-hidden rounded-2xl border border-ink-700 bg-ink-900/90 p-4 shadow-2xl shadow-black/20 sm:p-5"
     >
-      <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-red/70 to-transparent" />
       <div className="grid gap-5 lg:grid-cols-[minmax(230px,1fr)_minmax(0,1.4fr)_auto] lg:items-center">
         <div className="border-b border-ink-700 pb-4 lg:border-b-0 lg:border-r lg:pb-0 lg:pr-6">
-          <p className="mb-2 inline-flex rounded-md border border-red/30 bg-red/10 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.12em] text-red">
+          <p className="attendance-badge functional-accent theme-tag mb-2 inline-flex rounded-md border border-red/30 bg-red/10 px-2 py-1 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-red">
             Time Tracking &amp; Attendance
           </p>
-          <p className="font-mono text-3xl tracking-[0.08em] text-paper-50 sm:text-[2rem]" aria-label={`Current time ${time}`}>
-            {time}
+          <p className="attendance-clock font-mono text-3xl tracking-[0.08em] text-paper-50 sm:text-[2rem]" aria-label={`Current time ${time}`}>
+            <span aria-hidden="true">{Array.from(time).map((character, index) => (
+              <span className="clock-digit" key={`${index}-${character}`}>{character === " " ? "\u00a0" : character}</span>
+            ))}</span>
           </p>
-          <p className={`mt-1 font-mono text-[10px] tracking-wide ${active ? "text-teal" : "text-paper-200/50"}`}>
+          <p className={`mt-1 flex items-center gap-2 font-mono text-[10px] tracking-wide ${active ? "text-teal" : "text-paper-200/50"}`}>
+            <span aria-hidden="true" className={`animate-pulse-dot h-1.5 w-1.5 rounded-full ${active ? "bg-teal" : "bg-paper-200/60"}`} />
             {active ? `CLOCKED IN AT: ${formatClockTime(clockInAt)}` : "NOT CLOCKED IN"}
           </p>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="border-b border-ink-700 pb-3 sm:border-b-0 sm:border-r sm:pb-0 sm:pr-4">
-            <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-paper-200/60">Total Hours Today</p>
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-paper-200">Total Hours Today</p>
             <p className="mt-2 font-mono text-xl text-paper-50">{formatDuration(totalMs)}</p>
           </div>
           <div>
-            <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-paper-200/60">Shift Status</p>
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-paper-200">Shift Status</p>
             <p className={`mt-2 inline-flex items-center gap-2 font-mono text-sm ${active ? "text-teal" : "text-paper-200/60"}`}>
               <span className={`h-2 w-2 rounded-full ${active ? "animate-pulse-dot bg-teal shadow-[0_0_10px_rgba(16,185,129,0.65)]" : "bg-paper-200/35"}`} />
               {active ? "ACTIVE (In Progress)" : "NOT CLOCKED IN"}
@@ -190,7 +235,7 @@ function AttendanceBanner({ storageKey }: { storageKey: string }) {
           <button
             onClick={clockIn}
             disabled={active}
-            className="inline-flex items-center gap-2 rounded-lg bg-teal px-4 py-2.5 font-sans text-sm font-semibold text-space-950 shadow-lg shadow-teal/20 transition hover:bg-teal/90 disabled:cursor-not-allowed"
+            className="clock-action inline-flex items-center gap-2 rounded-lg px-4 py-2.5 font-sans text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
           >
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="9" />
@@ -201,7 +246,7 @@ function AttendanceBanner({ storageKey }: { storageKey: string }) {
           <button
             onClick={clockOut}
             disabled={!active}
-            className="inline-flex items-center gap-2 rounded-lg border border-red/40 bg-red/5 px-4 py-2.5 font-sans text-sm font-medium text-red/75 transition hover:bg-red/10 disabled:cursor-not-allowed disabled:opacity-45"
+            className="clock-secondary inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 font-sans text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
           >
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
               <circle cx="12" cy="12" r="9" />
@@ -220,6 +265,7 @@ export default function Dashboard({
   job,
   running,
   attendanceKey,
+  visible,
   onFiles,
   onNewRun,
   onOpenDirectory,
@@ -229,6 +275,7 @@ export default function Dashboard({
   job: Job | null;
   running: boolean;
   attendanceKey: string;
+  visible: boolean;
   onFiles: (files: File[]) => void;
   onNewRun: () => void;
   onOpenDirectory: (query?: string) => void;
@@ -236,11 +283,35 @@ export default function Dashboard({
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const directorySearchRef = useRef<HTMLInputElement>(null);
+  const highlightFrame = useRef(0);
+  const highlightBounds = useRef<DOMRect | null>(null);
   const [dragging, setDragging] = useState(false);
   const [directoryLoading, setDirectoryLoading] = useState(true);
   const [contractors, setContractors] = useState<SavedSupplier[]>([]);
   const [directoryQuery, setDirectoryQuery] = useState("");
 
+  useEffect(() => () => cancelAnimationFrame(highlightFrame.current), []);
+  const cardHighlight = {
+    onPointerEnter: (event: React.PointerEvent<HTMLElement>) => {
+      if (event.pointerType === "mouse") highlightBounds.current = event.currentTarget.getBoundingClientRect();
+    },
+    onPointerMove: (event: React.PointerEvent<HTMLElement>) => {
+      const bounds = highlightBounds.current;
+      if (event.pointerType !== "mouse" || !bounds) return;
+      const card = event.currentTarget;
+      const x = event.clientX - bounds.left;
+      const y = event.clientY - bounds.top;
+      cancelAnimationFrame(highlightFrame.current);
+      highlightFrame.current = requestAnimationFrame(() => {
+        card.style.setProperty("--mouse-x", `${x}px`);
+        card.style.setProperty("--mouse-y", `${y}px`);
+      });
+    },
+    onPointerLeave: () => {
+      highlightBounds.current = null;
+      cancelAnimationFrame(highlightFrame.current);
+    },
+  };
   useEffect(() => {
     setDirectoryQuery("");
     if (directorySearchRef.current) directorySearchRef.current.value = "";
@@ -306,7 +377,7 @@ export default function Dashboard({
             <button
               onClick={onNewRun}
               disabled={running}
-              className="rounded-md bg-white px-3 py-1.5 font-sans text-xs font-bold text-red shadow-sm transition hover:bg-paper-50 disabled:cursor-not-allowed disabled:opacity-50"
+              className="project-action rounded-md px-3 py-1.5 font-sans text-xs font-bold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50"
             >
               + New Project
             </button>
@@ -316,12 +387,12 @@ export default function Dashboard({
           </p>
         </div>
 
-        <AttendanceBanner storageKey={`dynaconsurv-attendance-${attendanceKey}`} />
+        <AttendanceBanner storageKey={`dynaconsurv-attendance-${attendanceKey}`} visible={visible} />
 
         <div className="grid items-stretch gap-4 xl:grid-cols-3">
-          <article className="flex min-h-[310px] flex-col rounded-2xl border border-ink-700 bg-[#16181E]/90 p-5 shadow-2xl shadow-black/20 backdrop-blur-xl">
+          <article {...cardHighlight} className="dashboard-interactive functional-card functional-purple workspace-card flex min-h-[310px] flex-col rounded-2xl border border-ink-700 bg-ink-900/90 p-5 shadow-2xl shadow-black/20">
             <div className="mb-4 flex items-center justify-between">
-              <span className="rounded-md border border-red/30 bg-red/10 px-2 py-1 font-mono text-[10px] font-semibold tracking-[0.16em] text-red">JOBLIST</span>
+              <span className="functional-accent theme-tag rounded-md border border-red/30 bg-red/10 px-2 py-1 font-mono text-[11px] font-semibold tracking-[0.16em] text-red">JOBLIST</span>
               <span className="font-mono text-[10px] text-paper-200/55">01 / ITB PROCESSING</span>
             </div>
             <h2 className="font-sans text-lg font-semibold text-paper-50">Start a new ITB run</h2>
@@ -348,10 +419,10 @@ export default function Dashboard({
                 role="button"
                 tabIndex={0}
                 aria-label="Upload ITB files"
-                className={`flex min-h-[108px] cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-3 py-4 text-center transition ${
+                className={`functional-dropzone flex min-h-[108px] cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-3 py-4 text-center transition ${
                   dragging
-                    ? "border-red bg-red/10"
-                    : "border-ink-700 bg-space-900/70 hover:border-red/50 hover:bg-red/5"
+                    ? "is-dragging border-red bg-red/10"
+                    : "border-red/50 bg-space-900/70 hover:border-red hover:bg-red/5"
                 }`}
               >
                 <input
@@ -373,29 +444,18 @@ export default function Dashboard({
               </div>
 
               <div className="flex flex-col items-center gap-3">
-                <svg viewBox="0 0 128 44" className="h-10 w-28" role="img" aria-label="Read, classify, and generate with JobList">
-                  <path d="M27 22h20m28 0h20" stroke="#262933" strokeWidth="1.5" />
-                  <path d="m43 18 5 4-5 4m44-8 5 4-5 4" stroke="#E63946" strokeWidth="1.5" fill="none" />
-                  {["READ", "AI", "SPEC"].map((label, index) => (
-                    <g key={label} transform={`translate(${index * 48},0)`}>
-                      <rect x="0" y="7" width="30" height="30" rx="8" fill="#16181E" stroke={index === 1 ? "#E63946" : "#262933"} />
-                      <circle cx="15" cy="17" r="3" fill={index === 1 ? "#E63946" : "#10B981"} />
-                      <text x="15" y="31" textAnchor="middle" fill="#AAB0BF" fontSize="6" fontFamily="monospace">{label}</text>
-                    </g>
-                  ))}
-                </svg>
                 <button
                   onClick={onNewRun}
                   disabled={running}
                   className="rounded-lg bg-maroon px-4 py-2 font-sans text-xs font-semibold text-paper-50 transition hover:bg-maroon-light disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  New Run
+                  + New Run
                 </button>
               </div>
             </div>
           </article>
 
-          <article className="flex min-h-[310px] flex-col rounded-2xl border border-ink-700 bg-[#16181E]/90 p-5 shadow-2xl shadow-black/20 backdrop-blur-xl">
+          <article {...cardHighlight} className="dashboard-interactive functional-card functional-blue workspace-card flex min-h-[310px] flex-col rounded-2xl border border-ink-700 bg-ink-900/90 p-5 shadow-2xl shadow-black/20">
             <input
               type="text"
               name="dashboard_autofill_trap"
@@ -405,13 +465,13 @@ export default function Dashboard({
               style={{ display: "none" }}
             />
             <div className="mb-4 flex items-center justify-between gap-2">
-              <span className="font-mono text-[10px] font-semibold tracking-[0.16em] text-red">CLIENT / CONTRACTOR LIST</span>
-              <span className="font-mono text-[10px] text-paper-200/55">{directoryLoading ? "…" : displayedRecordCount} RECORDS</span>
+              <span className="functional-accent theme-tag rounded-md border border-red/30 px-2 py-1 font-mono text-[11px] font-semibold tracking-[0.16em] text-red">CLIENT / CONTRACTOR LIST</span>
+              <span className="font-mono text-[10px] text-paper-200/55">{directoryLoading ? "…" : <AnimatedCount value={displayedRecordCount} visible={visible} />} RECORDS</span>
             </div>
             <h2 className="font-sans text-lg font-semibold text-paper-50">Manage your directory</h2>
             <p className="mt-1 font-sans text-xs text-paper-200/70">Search, import and maintain reusable supplier records.</p>
 
-            <div className="mt-4 flex items-center gap-2 rounded-lg border border-ink-700 bg-space-900/70 px-3 py-2">
+            <div className="dashboard-search functional-control mt-4 flex items-center gap-2 rounded-lg border border-ink-700 bg-space-900/70 px-3 py-2 focus-within:border-rose">
               <svg className="h-4 w-4 shrink-0 text-paper-200/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
               </svg>
@@ -429,7 +489,7 @@ export default function Dashboard({
                 placeholder="Q Search contractors..."
                 className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-paper-50 outline-none placeholder:text-paper-200/45"
               />
-              <button onClick={() => onOpenDirectory(directoryQuery)} className="font-mono text-[10px] text-red hover:text-rose">OPEN</button>
+              <button onClick={() => onOpenDirectory(directoryQuery)} className="functional-accent font-mono text-[10px] text-red hover:text-rose">OPEN</button>
             </div>
 
             <div className="mt-3 flex-1 divide-y divide-ink-700/70 overflow-hidden rounded-lg border border-ink-700/70">
@@ -449,9 +509,9 @@ export default function Dashboard({
                   <button
                     key={supplier.id}
                     onClick={() => onOpenDirectory(directoryQuery)}
-                    className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition hover:bg-ink-800/70"
+                    className="theme-row flex w-full items-center gap-3 px-3 py-2.5 text-left transition"
                   >
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-space-900 font-mono text-[10px] text-red">
+                    <span className="theme-avatar flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-ink-700 font-mono text-[10px]">
                       {(supplier.company_name || "C").slice(0, 1).toUpperCase()}
                     </span>
                     <span className="min-w-0 flex-1">
@@ -471,9 +531,9 @@ export default function Dashboard({
             </div>
           </article>
 
-          <article className="flex min-h-[310px] flex-col rounded-2xl border border-ink-700 bg-[#16181E]/90 p-5 shadow-2xl shadow-black/20 backdrop-blur-xl">
+          <article {...cardHighlight} className="dashboard-interactive functional-card functional-green workspace-card flex min-h-[310px] flex-col rounded-2xl border border-ink-700 bg-ink-900/90 p-5 shadow-2xl shadow-black/20">
             <div className="flex items-center justify-between">
-              <span className="font-mono text-[10px] font-semibold tracking-[0.16em] text-paper-200/70">SAVED RUNS</span>
+              <span className="functional-accent font-mono text-[11px] font-semibold tracking-[0.16em] text-paper-200">SAVED RUNS</span>
               <span className="font-mono text-paper-200/40" aria-hidden="true">···</span>
             </div>
             <h2 className="mt-2 font-sans text-lg font-semibold text-paper-50">Activity &amp; Overview</h2>
@@ -481,7 +541,7 @@ export default function Dashboard({
             <div className="mt-4 grid flex-1 grid-cols-2 gap-4">
               <div className="border-r border-ink-700 pr-4">
                 <div className="flex items-baseline gap-2">
-                  <span className="font-sans text-3xl font-semibold text-paper-50">{activeRuns}</span>
+                  <span className="font-sans text-3xl font-semibold text-paper-50"><AnimatedCount value={activeRuns} visible={visible} /></span>
                   <span className="font-mono text-[11px] text-paper-200/70">Active</span>
                 </div>
                 <p className="mt-1 truncate font-mono text-[11px] text-paper-200/75" title={latestRun?.title}>

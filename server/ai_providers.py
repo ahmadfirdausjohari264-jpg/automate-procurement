@@ -124,6 +124,10 @@ class UnsupportedSearchError(RuntimeError):
     """The provider/model does not support the live web-search tool."""
 
 
+class EmptyAIResponseError(RuntimeError):
+    """The provider returned no usable text."""
+
+
 def get_spec(provider: Optional[str]) -> ProviderSpec:
     """Return the spec for ``provider`` (env ``AI_PROVIDER`` else Gemini)."""
     pid = (provider or os.environ.get("AI_PROVIDER") or "gemini").strip().lower()
@@ -379,6 +383,40 @@ class ProviderClient:
         if self.provider == "openai":
             return self._openai_search(instruction, schema, model)
         return self._anthropic_search(instruction, schema, model)
+
+    def generate_chat(self, messages: Sequence[tuple[str, str]]) -> str:
+        """Send a bounded text conversation to Gemini without tools or file access."""
+        if self.provider != "gemini":
+            raise ValueError("Chat currently requires Gemini.")
+        contents = [
+            types.Content(
+                role="user" if role == "user" else "model",
+                parts=[types.Part.from_text(text=text)],
+            )
+            for role, text in messages
+        ]
+        client = self._get_client()
+        try:
+            response = client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=(
+                        "You are a procurement assistant. Be clear about uncertainty, "
+                        "do not invent details or sources, and advise users to verify "
+                        "technical specifications and decisions. You have no access to "
+                        "documents or drafts unless their text is included in the chat."
+                    ),
+                    max_output_tokens=2048,
+                ),
+            )
+        finally:
+            client.close()
+            self._client = None
+        text = (response.text or "").strip()
+        if not text:
+            raise EmptyAIResponseError("Gemini returned no text.")
+        return text
 
     # -- Gemini ------------------------------------------------------------
     def _gemini_generate(self, parts, schema, system, temperature, model) -> str:

@@ -133,7 +133,7 @@ export default function QuickSupplierSearch({
   };
 
   return (
-    <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
+    <div className="glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
       <form onSubmit={run} className="space-y-3">
         <div>
           <label htmlFor="quick-supplier-item-name" className="font-mono text-xs uppercase tracking-wide text-paper-200/85">Item name</label>
@@ -187,7 +187,7 @@ export default function QuickSupplierSearch({
               <div
                 id="quick-supplier-item-suggestions"
                 role="listbox"
-                className="absolute left-0 right-0 top-full z-50 mt-1 max-h-60 overflow-y-auto rounded-lg border border-[#9E0000]/60 bg-[#19191C] shadow-2xl"
+                className="absolute left-0 right-0 top-full z-50 mt-1 max-h-60 overflow-y-auto rounded-lg border border-[#9E0000]/60 bg-ink-900 shadow-2xl"
               >
                 {directoryLoading ? (
                   <p className="px-3 py-2.5 font-mono text-xs text-paper-200/65">Loading supplier directory…</p>
@@ -212,8 +212,8 @@ export default function QuickSupplierSearch({
                         }}
                         className={`block w-full px-3 py-2 text-left transition ${
                           activeSuggestion === index
-                            ? "bg-[#4D0000]/50 text-white"
-                            : "text-paper-100 hover:bg-[#4D0000]/40 hover:text-white"
+                            ? "bg-maroon-800 text-paper-50"
+                            : "text-paper-100 hover:bg-maroon-800 hover:text-paper-50"
                         }`}
                       >
                         <span className="block truncate font-mono text-xs font-semibold">
@@ -255,9 +255,9 @@ export default function QuickSupplierSearch({
       </form>
 
       {suppliers.length > 0 && (
-        <div className="mt-5 max-h-[60vh] overflow-auto rounded-xl border border-ink-800 bg-[#16181E]">
+        <div className="mt-5 max-h-[60vh] overflow-auto rounded-xl border border-ink-800 bg-ink-900">
           <table className="w-full min-w-[620px] border-collapse text-left">
-            <thead className="sticky top-0 bg-[#12141A] font-mono text-[10px] uppercase tracking-wider text-paper-200/75">
+            <thead className="sticky top-0 bg-space-900 font-mono text-[10px] uppercase tracking-wider text-paper-200/75">
               <tr>
                 <th className="px-3 py-3">ID</th>
                 <th className="px-3 py-3">NAME</th>
@@ -267,7 +267,7 @@ export default function QuickSupplierSearch({
             </thead>
             <tbody className="divide-y divide-white/5 font-mono text-xs">
               {suppliers.map((s, i) => (
-                <tr key={`${s.company_name}-${i}`} className="transition-colors hover:bg-white/[0.04]">
+                <tr key={`${s.company_name}-${i}`} className="transition-colors hover:bg-ink-800">
                   <td className="px-3 py-3 text-paper-200/60">{i + 1}</td>
                   <td className="px-3 py-3 font-semibold text-paper-50">{s.company_name || "—"}</td>
                   <td className="px-3 py-3 text-paper-200/85">

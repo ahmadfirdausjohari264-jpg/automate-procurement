@@ -43,7 +43,7 @@ export default function HistoryDrawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby="history-drawer-title"
-        className="history-drawer-panel relative flex h-full w-full max-w-md flex-col border-l border-ink-700 bg-ink-950 shadow-2xl shadow-black/50"
+        className="glass-card history-drawer-panel relative flex h-full w-full max-w-md flex-col border-l border-ink-700 bg-ink-950 shadow-2xl shadow-black/50"
       >
         <div className="flex items-start justify-between border-b border-ink-800 px-5 py-5">
           <div>

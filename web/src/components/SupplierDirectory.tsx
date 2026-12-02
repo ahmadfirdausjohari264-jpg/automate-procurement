@@ -56,18 +56,18 @@ function SupplierTagInput({
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#4A4A4A]/40 bg-[#1C1C1C] p-2">
+    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-800 p-2">
       {tags.map((tag) => (
         <span
           key={tag}
-          className="flex items-center gap-1.5 rounded-md border border-[#9E0000]/50 bg-[#4D0000]/40 px-2.5 py-1 font-mono text-xs text-red-200"
+          className="flex items-center gap-1.5 rounded-md border border-red/30 bg-maroon-800 px-2.5 py-1 font-mono text-xs text-paper-50"
         >
           {tag}
           <button
             type="button"
             aria-label={`Remove ${tag} tag`}
             onClick={() => onChange(tags.filter((current) => current !== tag))}
-            className="text-red-200/70 transition hover:text-white"
+            className="text-paper-200 transition hover:text-paper-50"
           >
             ×
           </button>
@@ -278,12 +278,12 @@ export default function SupplierDirectory({
   };
 
   return (
-    <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
+    <div className="functional-card functional-blue workspace-card rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">Master supplier list</p>
+          <p className="functional-accent font-mono text-xs uppercase tracking-wide text-paper-200/85">Master supplier list</p>
           <p className="mt-1 font-mono text-[11px] text-paper-200/80">
-            {filtered.length} supplier{filtered.length === 1 ? "" : "s"} shown · master directory
+            {loading ? "Loading directory…" : `✓ ${filtered.length} contractor${filtered.length === 1 ? "" : "s"} matched · master directory`}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -374,9 +374,9 @@ export default function SupplierDirectory({
       ) : filtered.length === 0 ? (
         <p className="mt-6 font-mono text-xs text-paper-200/80">No suppliers match “{activeQuery}”.</p>
       ) : (
-        <div className="mt-4 max-h-[60vh] overflow-auto rounded-xl border border-ink-800 bg-[#16181E]">
-          <table className="w-full min-w-[640px] border-collapse text-left">
-            <thead className="sticky top-0 z-10 bg-[#12141A] font-mono text-[10px] uppercase tracking-wider text-paper-200/80">
+        <div className="composer-scroll mt-4 max-h-[60vh] overflow-auto rounded-xl border border-ink-800">
+          <table className="directory-table w-full min-w-[640px] text-left">
+            <thead className="sticky top-0 z-10 bg-space-900 font-mono text-[10px] uppercase tracking-wider text-paper-200/80">
               <tr>
                 <th className="px-3 py-3 font-medium">ID</th>
                 <th className="px-3 py-3 font-medium">NAME</th>
@@ -384,7 +384,7 @@ export default function SupplierDirectory({
                 <th className="px-3 py-3 font-medium">SOURCE / ACTIONS</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/5 font-mono text-xs">
+            <tbody className="divide-y divide-ink-700/60 font-mono text-xs">
               {filtered.map((s) => (
                 editingId === s.id ? (
                   <tr key={s.id}>
@@ -436,7 +436,7 @@ export default function SupplierDirectory({
                     </td>
                   </tr>
                 ) : (
-                  <tr key={s.id} className="transition-colors hover:bg-white/[0.04]">
+                  <tr key={s.id} className="directory-row transition-colors">
                     <td className="px-3 py-3 text-paper-200/60">{s.id.slice(0, 7)}</td>
                     <td className="max-w-56 px-3 py-3">
                       <div className="truncate font-semibold text-paper-50">{s.company_name || "— unnamed —"}</div>
@@ -457,7 +457,7 @@ export default function SupplierDirectory({
                           {normalizeSupplierTags(s.tags).map((tag) => (
                             <span
                               key={tag}
-                              className="rounded-md border border-[#9E0000]/50 bg-[#4D0000]/40 px-2.5 py-1 font-mono text-xs text-red-200"
+                              className="directory-tag rounded-md border border-red/30 bg-maroon-800 px-2.5 py-1 font-mono text-xs text-paper-50"
                             >
                               {tag}
                             </span>

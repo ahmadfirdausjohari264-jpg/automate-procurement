@@ -2,6 +2,7 @@
 import os
 import io
 import json
+import logging
 import math
 import re
 import uuid
@@ -9,7 +10,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Literal, Optional, Union
 from urllib.parse import urlsplit
 
 try:
@@ -27,22 +28,26 @@ from pydantic import BaseModel, Field, ValidationError
 from extractors.universal_extractor import UniversalExtractor
 from extractors.pdf_extractor import PDFExtractor, fitz
 
-from .ai_providers import PROVIDERS, get_spec, provider_label
+from .ai_providers import EmptyAIResponseError, PROVIDERS, ProviderClient, get_spec, provider_label
 from .auth import (
     COOKIE_NAME,
-    SESSION_DAYS,
+    LoginThrottle,
     bootstrap_admin,
     cookie_samesite,
     cookie_secure,
     current_user,
+    decode_token,
     login_throttle,
     make_token,
+    session_expiry,
     require_admin,
     user_from_token,
     user_store,
+    validate_password,
 )
 from .email_composer import COMPOSER_ATTACHMENT_EXTENSIONS, build_attachment_zip
 from .jobs import JobEditError, job_manager
+from .history import HistoryStorageError
 from .supplier_store import supplier_store
 from .supplier_parser import parse_supplier_files
 from .suppliers import SupplierFinder, quota_status, supplier_finder
@@ -70,6 +75,15 @@ from .vsmart_catalog import (
 class RenameRequest(BaseModel):
     """Body for renaming a saved history entry."""
     title: str
+
+
+class AssistantMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=12000)
+
+
+class AssistantChatRequest(BaseModel):
+    messages: List[AssistantMessage] = Field(min_length=1, max_length=21)
 
 
 class LineItemUpdate(BaseModel):
@@ -134,6 +148,12 @@ class LoginRequest(BaseModel):
     """Credentials submitted from the login screen."""
     username: str
     password: str
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=256)
+    confirm_password: str = Field(max_length=256)
 
 
 class CreateUserRequest(BaseModel):
@@ -270,18 +290,27 @@ def _origin_allowed(origin: str, request: Request) -> bool:
     return bool(parsed.netloc and host and parsed.netloc.casefold() == host.casefold())
 
 
-def _set_session_cookie(response: Response, request: Request, user: Dict) -> None:
+def _set_session_cookie(
+    response: Response, request: Request, user: Dict,
+    issued_at: Optional[int] = None, expires_at: Optional[int] = None,
+) -> int:
     """Issue the httpOnly session cookie with hardened attributes."""
     secure = cookie_secure(request) or cookie_samesite() == "none"
+    token = make_token(user, issued_at, expires_at)
+    payload = decode_token(token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Session expired or invalid")
+    expires_at = session_expiry(int(payload["iat"]), int(payload["exp"]))
     response.set_cookie(
         key=COOKIE_NAME,
-        value=make_token(user),
-        max_age=SESSION_DAYS * 24 * 3600,
+        value=token,
+        max_age=max(0, expires_at - int(datetime.now().timestamp())),
         httponly=True,
         samesite=cookie_samesite(),
         secure=secure,
         path="/",
     )
+    return expires_at
 
 
 class LimitBodySizeMiddleware:
@@ -313,6 +342,14 @@ class LimitBodySizeMiddleware:
 app = FastAPI(title="Automate Procurement API", version="0.1.0")
 
 
+@app.exception_handler(HistoryStorageError)
+async def history_storage_error(request: Request, exc: HistoryStorageError):
+    logging.getLogger(__name__).exception("History storage failure", exc_info=exc)
+    return JSONResponse(status_code=503, content={
+        "detail": "History storage failed. Check server logs and available storage before retrying."
+    })
+
+
 @app.on_event("startup")
 def migrate_supplier_business_scope_tags():
     supplier_store.migrate_business_scope_tags()
@@ -322,6 +359,7 @@ def migrate_supplier_business_scope_tags():
 _PUBLIC_PATHS = {
     "/api/health",
     "/api/auth/login",
+    "/api/auth/register",
     "/api/auth/logout",
     "/api/auth/me",
     "/api/auth/status",
@@ -411,6 +449,9 @@ def health():
 
 
 # ------------------------------------------------------------------- auth
+registration_throttle = LoginThrottle(max_attempts=10, window_seconds=300)
+
+
 @app.post("/api/auth/login")
 def login(body: LoginRequest, request: Request, response: Response):
     """Verify credentials and set the session cookie."""
@@ -427,8 +468,32 @@ def login(body: LoginRequest, request: Request, response: Response):
         login_throttle.record_failure(client_ip, body.username)
         raise HTTPException(status_code=401, detail="Invalid username or password.")
     login_throttle.reset(client_ip, body.username)
-    _set_session_cookie(response, request, user)
-    return {"user": user}
+    expires_at = _set_session_cookie(response, request, user)
+    return {"user": user, "expires_at": expires_at}
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(body: RegisterRequest, request: Request):
+    """Create a non-admin account without signing the user in."""
+    client_ip = request.client.host if request.client else "unknown"
+    retry_after = registration_throttle.retry_after(client_ip, client_ip)
+    if retry_after:
+        raise HTTPException(status_code=429, detail="Too many registration attempts. Try again later.",
+                            headers={"Retry-After": str(retry_after)})
+    registration_throttle.record_failure(client_ip, client_ip)
+    if (body.password != body.confirm_password or len(body.password) < 8
+            or not any(c.isascii() and c.isalpha() for c in body.password)
+            or not any(c.isascii() and c.isdigit() for c in body.password)):
+        raise HTTPException(status_code=400, detail="Incorrect password please re-enter")
+    try:
+        validate_password(body.password, body.username.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Incorrect password please re-enter")
+    try:
+        user_store.create(body.username, body.password, role="user")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True}
 
 
 @app.post("/api/auth/logout")
@@ -450,7 +515,10 @@ def me(request: Request):
     user = user_from_token(request.cookies.get(COOKIE_NAME))
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    return {"user": user}
+    payload = decode_token(request.cookies.get(COOKIE_NAME, ""))
+    if not payload:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return {"user": user, "expires_at": session_expiry(int(payload["iat"]), int(payload["exp"]))}
 
 
 @app.get("/api/auth/status")
@@ -496,7 +564,10 @@ def set_user_password(
     # A reset invalidates the target's existing sessions. Keep the admin's own
     # session alive when they reset their own password.
     if admin.get("id") == user_id:
-        _set_session_cookie(response, request, user)
+        payload = decode_token(request.cookies.get(COOKIE_NAME, ""))
+        if not payload:
+            raise HTTPException(status_code=401, detail="Session expired or invalid")
+        _set_session_cookie(response, request, user, int(payload["iat"]), int(payload["exp"]))
     return user
 
 
@@ -641,9 +712,10 @@ def _user_settings(user: dict) -> dict:
     return user_store.get(user.get("id", "")) or {}
 
 
-def _require_personal_key(user: dict, provider: str) -> None:
+def _require_personal_key(user: dict, provider: str) -> str:
     """Reject AI actions until the caller has saved their own key for ``provider``."""
-    if not user_store.api_key(user.get("id", ""), provider):
+    key = user_store.api_key(user.get("id", ""), provider)
+    if not key:
         raise HTTPException(
             status_code=403,
             detail=(
@@ -651,6 +723,39 @@ def _require_personal_key(user: dict, provider: str) -> None:
                 "before using the system."
             ),
         )
+    return key
+
+
+@app.post("/api/assistant/chat")
+def assistant_chat(body: AssistantChatRequest, user: dict = Depends(current_user)):
+    """Send only the user's supplied conversation to Gemini."""
+    messages = body.messages
+    if (len(messages) % 2 == 0
+        or any(message.role != ("user" if index % 2 == 0 else "assistant")
+               or not message.text.strip() for index, message in enumerate(messages))
+        or sum(len(message.text) for message in messages) > 48000):
+        raise HTTPException(status_code=400, detail="Invalid or oversized chat conversation.")
+    key = _require_personal_key(user, "gemini")
+    try:
+        client = ProviderClient(
+            provider="gemini",
+            api_key=key,
+            model=user_store.model_for(user.get("id", ""), "gemini"),
+            timeout_ms=60000,
+        )
+        answer = client.generate_chat([(message.role, message.text) for message in messages])
+    except EmptyAIResponseError as exc:
+        raise HTTPException(status_code=502, detail="Gemini returned no text. Try rephrasing your question.") from exc
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        code = code if isinstance(code, int) else None
+        logging.getLogger(__name__).error("Gemini chat failed (%s, code %s)", type(exc).__name__, code)
+        if code == 429:
+            raise HTTPException(status_code=429, detail="Gemini quota or rate limit reached. Try again later.") from exc
+        if code in (401, 403):
+            raise HTTPException(status_code=502, detail="Gemini rejected the API key. Check your Gemini settings.") from exc
+        raise HTTPException(status_code=502, detail="Could not get a response from Gemini. Check your model and try again.") from exc
+    return {"reply": answer}
 
 
 def _owned_job(job_id: str, user: dict):
@@ -1489,6 +1594,22 @@ def get_job(job_id: str, user: dict = Depends(current_user)):
     return _owned_job(job_id, user).to_dict()
 
 
+@app.post("/api/jobs/{job_id}/retry")
+def retry_interrupted_job(job_id: str, user: dict = Depends(current_user)):
+    """Retry a run interrupted by a server restart."""
+    job = _owned_job(job_id, user)
+    if job.status != "error" or job.stage != "interrupted":
+        raise HTTPException(status_code=409, detail="Only interrupted runs can be retried.")
+    provider = get_spec((job.config or {}).get("provider") or _user_settings(user).get("ai_provider")).id
+    _require_personal_key(user, provider)
+    try:
+        return job_manager.retry_interrupted(
+            job_id, api_key=_user_api_key(user, provider), provider=provider,
+        ).to_dict()
+    except JobEditError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
 @app.post("/api/jobs/{job_id}/email-draft/generate")
 def generate_email_draft(
     job_id: str,
@@ -1563,6 +1684,21 @@ def download_email_attachments(
             "Content-Disposition": f'attachment; filename="rfq_email_attachments_{job_id}.zip"',
         },
     )
+
+
+@app.get("/api/jobs/{job_id}/email-draft/attachments/file")
+def download_email_attachment(
+    job_id: str,
+    attachment_id: str,
+    user: dict = Depends(current_user),
+):
+    """Download one available email draft document."""
+    _owned_job(job_id, user)
+    attachment = job_manager.email_attachment_file(job_id, attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="Attachment file is not available.")
+    source, name = attachment
+    return FileResponse(source, filename=name)
 
 
 @app.post("/api/email-composer/attachments/package")

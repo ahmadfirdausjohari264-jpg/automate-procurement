@@ -132,7 +132,7 @@ export default function AiSettings({
       )}
 
       {/* ── provider ─────────────────────────────────────────────── */}
-      <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
+      <div className="glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
         <div className="flex items-center justify-between">
           <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">
             ai provider
@@ -164,7 +164,7 @@ export default function AiSettings({
       </div>
 
       {/* ── API key for the selected provider ────────────────────── */}
-      <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
+      <div className="glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
         <div className="flex items-center justify-between">
           <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">
             {active.id} api key
@@ -224,7 +224,7 @@ export default function AiSettings({
       </div>
 
       {/* ── model for the selected provider ──────────────────────── */}
-      <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
+      <div className="glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
         <div className="flex items-center justify-between">
           <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">model</p>
           <span className="font-mono text-[11px] text-paper-200/80">
@@ -265,7 +265,7 @@ export default function AiSettings({
       </div>
 
       {/* ── supplier search target ───────────────────────────────── */}
-      <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
+      <div className="glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
         <div className="flex items-center justify-between gap-4">
           <div>
             <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">

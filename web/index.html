@@ -1,8 +1,26 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (() => {
+        let preference;
+        try {
+          preference = localStorage.getItem("procurement-theme");
+        } catch (error) {
+          console.warn("Could not read the theme preference.", error);
+        }
+        document.documentElement.dataset.theme =
+          preference === "light" || preference === "dark"
+            ? preference
+            : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      })();
+    </script>
+    <style>
+      html { background: #09090b; color-scheme: dark; }
+      html[data-theme="light"] { background: #f8fafc; color-scheme: light; }
+    </style>
     <title>DYNACONSURV</title>
     <meta name="description" content="DYNACONSURV procurement dashboard for ITB pipelines, supplier directories and saved runs." />
     <meta name="theme-color" content="#0D0E12" />

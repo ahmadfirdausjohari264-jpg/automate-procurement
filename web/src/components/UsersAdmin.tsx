@@ -22,6 +22,7 @@ export default function UsersAdmin({
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   const load = async () => {
     try {
@@ -45,9 +46,10 @@ export default function UsersAdmin({
 
   const add = async () => {
     if (!username.trim() || password.length < 4) {
-      onError("A username and a password of at least 4 characters are required.");
+      setValidationError("A username and a password of at least 4 characters are required.");
       return;
     }
+    setValidationError(null);
     setCreating(true);
     try {
       await createUser({ username: username.trim(), password, display_name: displayName, role });
@@ -96,7 +98,7 @@ export default function UsersAdmin({
   };
 
   return (
-    <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
+    <div className="glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">User accounts</p>
@@ -118,7 +120,7 @@ export default function UsersAdmin({
         <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <input
             value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            onChange={(e) => { setUsername(e.target.value); setValidationError(null); }}
             placeholder="username"
             className="rounded border border-ink-700 bg-ink-950/60 px-2.5 py-1.5 font-mono text-xs text-paper-50 placeholder:text-paper-200/70 focus:border-rose focus:outline-none"
           />
@@ -131,7 +133,7 @@ export default function UsersAdmin({
           <input
             type="password"
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(e) => { setPassword(e.target.value); setValidationError(null); }}
             placeholder="password (min 8 chars)"
             className="rounded border border-ink-700 bg-ink-950/60 px-2.5 py-1.5 font-mono text-xs text-paper-50 placeholder:text-paper-200/70 focus:border-rose focus:outline-none"
           />
@@ -144,6 +146,7 @@ export default function UsersAdmin({
             <option value="admin">admin</option>
           </select>
         </div>
+        {validationError && <p role="alert" className="mt-3 font-mono text-xs text-danger">{validationError}</p>}
         <div className="mt-3 flex justify-end">
           <button
             onClick={add}

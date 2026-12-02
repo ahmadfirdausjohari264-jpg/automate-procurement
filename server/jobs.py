@@ -1,5 +1,6 @@
 """In-memory job queue that runs the extraction pipeline in a thread pool."""
 import os
+import logging
 import shutil
 import threading
 import traceback
@@ -7,12 +8,12 @@ import uuid
 import zipfile
 import io
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .history import history_store
+from .history import HistoryStorageError, history_store
 from .email_drafts import build_email_draft, sync_attachment_references
 from .email_sanitizer import sanitize_email_text
 from .pipeline import rebuild_artifacts, run_pipeline
@@ -155,8 +156,10 @@ class JobManager:
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise UploadValidationError("No files uploaded.")
         job.files.extend(names)
+        job.config = self._build_config(model, include_images, pattern, skip_files, {}, provider)
 
         with self._lock:
+            history_store.save(job)
             self._jobs[job_id] = job
 
         if job.files:
@@ -167,14 +170,19 @@ class JobManager:
                 f"{len(job.files)} file(s) uploaded: {', '.join(job.files[:3])}{more}",
             )
 
-        workspace = WORKSPACE_ROOT / job_id
-        workspace.mkdir(parents=True, exist_ok=True)
-        output_path = workspace / "specification_sheet.docx"
-
-        self._pool.submit(
-            self._run, job, str(upload_dir), str(output_path), model, include_images,
-            pattern, skip_files, api_key, provider,
-        )
+        try:
+            workspace = WORKSPACE_ROOT / job_id
+            workspace.mkdir(parents=True, exist_ok=True)
+            output_path = workspace / "specification_sheet.docx"
+            self._pool.submit(
+                self._run, job, str(upload_dir), str(output_path), model, include_images,
+                pattern, skip_files, api_key, provider,
+            )
+        except Exception:
+            job.status, job.stage = "error", "interrupted"
+            job.message = job.error = "Could not start this run. Retry to process the uploaded files."
+            history_store.save(job)
+            raise
         return job
 
     def _run(self, job: Job, upload_dir: str, output_path: str, model, include_images, pattern,
@@ -200,8 +208,6 @@ class JobManager:
             has_warnings = bool(result["data"].get("warnings"))
             self._update(
                 job,
-                status="done",
-                stage="done",
                 message=(
                     "Specification sheet generated with warnings"
                     if has_warnings
@@ -218,7 +224,8 @@ class JobManager:
                 f"Specification sheet saved as {v['tag']}",
                 version=v["id"] if v else None,
             )
-            history_store.save(job)
+            history_store.save(replace(job, status="done", stage="done"))
+            self._update(job, status="done", stage="done")
         except Exception as e:
             job.config = self._build_config(model, include_images, pattern, skip_files, {}, provider)
             self._update(
@@ -230,7 +237,15 @@ class JobManager:
                 log=f"ERROR: {e}",
             )
             self._audit(job, "run_failed", str(e))
-            history_store.save(job)
+            try:
+                history_store.save(job)
+            except HistoryStorageError:
+                logging.getLogger(__name__).exception("Could not save failed job %s", job.id)
+                self._update(
+                    job,
+                    message="Could not save job history. Check server logs and available storage.",
+                    error="The run could not be saved to history. Check server logs and available storage.",
+                )
             traceback.print_exc()
 
     @staticmethod
@@ -250,6 +265,11 @@ class JobManager:
                           api_key: Optional[str] = None,
                           provider: Optional[str] = None) -> Optional[Job]:
         """Append files to a finished job's folder and reprocess only the new ones."""
+        with self._lock:
+            return self._add_and_reprocess(job_id, files, api_key, provider)
+
+    def _add_and_reprocess(self, job_id: str, files: List,
+                           api_key: Optional[str], provider: Optional[str]) -> Optional[Job]:
         job = self.get(job_id)
         if job is None:
             return None
@@ -259,6 +279,8 @@ class JobManager:
                 "This run is still processing; wait for it to finish before adding files."
             )
 
+        record = history_store.load(job_id) or {}
+        cfg = job.config or (record.get("config") or {})
         upload_dir = UPLOAD_ROOT / job_id
         names = save_uploads(
             files, upload_dir, existing_names=job.files, allow_replace=True
@@ -272,8 +294,6 @@ class JobManager:
                 job.files.append(name)
                 existing.add(name.casefold())
 
-        record = history_store.load(job_id) or {}
-        cfg = job.config or (record.get("config") or {})
         self._audit(job, "files_added", f"{added} file(s) added, reprocessing queued")
         self._update(
             job,
@@ -284,7 +304,19 @@ class JobManager:
             message="Adding files…",
             log=f"{added} file(s) added — reprocessing",
         )
-        self._pool.submit(self._run_incremental, job, cfg, record, api_key, provider)
+        try:
+            history_store.save(job)
+        except HistoryStorageError:
+            job.status, job.stage = "error", "interrupted"
+            job.message = job.error = "Could not save this run. Retry after resolving the storage error."
+            raise
+        try:
+            self._pool.submit(self._run_incremental, job, cfg, record, api_key, provider)
+        except Exception:
+            job.status, job.stage = "error", "interrupted"
+            job.message = job.error = "Could not start reprocessing. Retry this run."
+            history_store.save(job)
+            raise
         return job
 
     def _run_incremental(self, job: Job, cfg: Dict, record: Dict,
@@ -312,8 +344,6 @@ class JobManager:
             job.config = {**cfg, "processed": result["processed"]}
             self._update(
                 job,
-                status="done",
-                stage="done",
                 message="Specification sheet updated",
                 output_path=result["output_path"],
                 data=result["data"],
@@ -326,7 +356,8 @@ class JobManager:
                 f"Updated specification sheet saved as {v['tag']}",
                 version=v["id"] if v else None,
             )
-            history_store.save(job)
+            history_store.save(replace(job, status="done", stage="done"))
+            self._update(job, status="done", stage="done")
         except Exception as e:
             self._update(
                 job,
@@ -337,7 +368,15 @@ class JobManager:
                 log=f"ERROR: {e}",
             )
             self._audit(job, "reprocess_failed", str(e))
-            history_store.save(job)
+            try:
+                history_store.save(job)
+            except HistoryStorageError:
+                logging.getLogger(__name__).exception("Could not save failed job %s", job.id)
+                self._update(
+                    job,
+                    message="Could not save job history. Check server logs and available storage.",
+                    error="The run could not be saved to history. Check server logs and available storage.",
+                )
             traceback.print_exc()
 
     def update_line_item(self, job_id: str, index: int, changes: Dict,
@@ -720,46 +759,44 @@ class JobManager:
                 return None
         return zip_path
 
-    def email_attachment_zip(self, job_id: str, selected_ids: List[str]) -> Optional[bytes]:
-        """Bundle selected email draft documents into a ZIP byte archive."""
+    def email_attachment_file(self, job_id: str, attachment_id: str) -> Optional[tuple[Path, str]]:
+        """Resolve an available email attachment and its download name."""
         job = self.get(job_id)
         if job is None or not job.email_draft:
             return None
+        option = next(
+            (item for item in job.email_draft.get("available_attachments") or []
+             if item.get("id") == attachment_id),
+            None,
+        )
+        if not option:
+            return None
+        kind = option.get("kind")
+        name = option.get("name") or attachment_id
+        if kind in ("uploaded", "source") and Path(name).name != name:
+            return None
+        if kind == "specification":
+            source = Path(job.output_path) if job.output_path else WORKSPACE_ROOT / job_id / "specification_sheet.docx"
+            if not str(name).lower().endswith(".docx"):
+                name = f"{name}.docx"
+        elif kind == "uploaded":
+            source = WORKSPACE_ROOT / job_id / "email_attachments" / name
+        elif kind == "source":
+            source = UPLOAD_ROOT / job_id / name
+        else:
+            return None
+        return (source, Path(name).name) if source.is_file() else None
 
-        draft = job.email_draft
-        options = {
-            item.get("id"): item
-            for item in (draft.get("available_attachments") or [])
-            if item.get("id")
-        }
+    def email_attachment_zip(self, job_id: str, selected_ids: List[str]) -> Optional[bytes]:
+        """Bundle selected email draft documents into a ZIP byte archive."""
         buffer = io.BytesIO()
         added_names = set()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             for attachment_id in dict.fromkeys(selected_ids):
-                option = options.get(attachment_id)
-                if not option:
+                attachment = self.email_attachment_file(job_id, attachment_id)
+                if attachment is None:
                     continue
-
-                kind = option.get("kind")
-                name = option.get("name") or attachment_id
-                source = None
-                if kind == "specification":
-                    if job.output_path:
-                        source = Path(job.output_path)
-                    else:
-                        source = WORKSPACE_ROOT / job_id / "specification_sheet.docx"
-                elif kind == "uploaded":
-                    source = WORKSPACE_ROOT / job_id / "email_attachments" / name
-                elif kind == "source":
-                    source = UPLOAD_ROOT / job_id / name
-
-                if not source or not source.is_file():
-                    continue
-
-                arcname = name
-                if kind == "specification" and not str(name).lower().endswith(".docx"):
-                    arcname = f"{name}.docx"
-                base = Path(arcname).name
+                source, base = attachment
                 if base in added_names:
                     stem = Path(base).stem
                     suffix = Path(base).suffix
@@ -786,11 +823,19 @@ class JobManager:
             job = self._jobs.get(job_id)
         if job is not None:
             return job
-        record = history_store.load(job_id)
-        if record is None:
-            return None
-        loaded = Job.from_record(record)
         with self._lock:
+            if job_id in self._jobs:
+                return self._jobs[job_id]
+            record = history_store.load(job_id)
+            if record is None:
+                return None
+            loaded = Job.from_record(record)
+            if loaded.status in ("queued", "running"):
+                loaded.status = "error"
+                loaded.stage = "interrupted"
+                loaded.message = "This run was interrupted by a server restart. Retry to process the uploaded files."
+                loaded.error = loaded.message
+                history_store.save(loaded)
             self._jobs[job_id] = loaded
         return loaded
 
@@ -803,7 +848,49 @@ class JobManager:
 
     def history(self, owner: Optional[str] = None) -> List[Dict]:
         """Return the persisted history index (newest first), scoped to an owner."""
+        for entry in history_store.list(owner):
+            if entry.get("status") in ("queued", "running"):
+                self.get(entry["id"])
         return history_store.list(owner)
+
+    def retry_interrupted(self, job_id: str, api_key: Optional[str] = None,
+                          provider: Optional[str] = None) -> Job:
+        """Retry an interrupted run using its saved inputs and settings."""
+        with self._lock:
+            job = self.get(job_id)
+            if job is None or job.stage != "interrupted" or job.status != "error":
+                raise JobEditError("Only interrupted runs can be retried.", status_code=409)
+            upload_dir = UPLOAD_ROOT / job.id
+            if not upload_dir.is_dir() or any(not (upload_dir / name).is_file() for name in job.files):
+                raise JobEditError("The original uploaded files are unavailable. Start a new run.")
+            record = history_store.load(job.id)
+            if record is None:
+                raise JobEditError("The saved run is unavailable.")
+            cfg = job.config or {}
+            old_message, old_error = job.message, job.error
+            job.status, job.stage, job.message, job.error = "queued", "queued", "Retry queued", None
+            try:
+                history_store.save(job)
+            except HistoryStorageError:
+                job.status, job.stage = "error", "interrupted"
+                job.message, job.error = old_message, old_error
+                raise
+            try:
+                if job.data:
+                    self._pool.submit(self._run_incremental, job, cfg, record, api_key, provider)
+                else:
+                    output_path = WORKSPACE_ROOT / job.id / "specification_sheet.docx"
+                    self._pool.submit(
+                        self._run, job, str(upload_dir), str(output_path),
+                        cfg.get("model"), cfg.get("include_images", True),
+                        cfg.get("pattern", "*"), cfg.get("skip_files"), api_key, provider,
+                    )
+            except Exception:
+                job.status, job.stage = "error", "interrupted"
+                job.message, job.error = old_message, old_error
+                history_store.save(job)
+                raise
+            return job
 
     def delete(self, job_id: str, owner: Optional[str] = None) -> bool:
         """Drop a job from memory and disk, if the owner is allowed to."""

@@ -56,8 +56,8 @@ export default function VSmartDocumentDropZone({
         setDragging(false);
         if (!disabled) acceptFiles(Array.from(event.dataTransfer.files));
       }}
-      className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed bg-[#121214] p-8 text-center transition ${
-        dragging ? "border-[#9E0000] bg-[#4D0000]/15" : "border-[#4A4A4A]/50 hover:border-[#9E0000]"
+      className={`glass-dropzone flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed bg-ink-950 p-8 text-center transition ${
+        dragging ? "is-dragging border-[#9E0000] bg-[#4D0000]/15" : "border-[#4A4A4A]/50 hover:border-[#9E0000]"
       } ${disabled ? "pointer-events-none opacity-60" : ""}`}
     >
       <input

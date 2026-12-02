@@ -2,9 +2,13 @@ import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
+from server import app as app_module
 from server.jobs import Job, JobEditError, JobManager
 from server.email_sanitizer import sanitize_email_text
 from server.email_drafts import sync_attachment_references
@@ -293,6 +297,64 @@ class EmailDraftTests(unittest.TestCase):
             "email_draft_attachment_added",
             [event["action"] for event in updated.audit],
         )
+
+    def test_resolves_available_files_for_individual_download_and_zip(self):
+        with TemporaryDirectory() as temp_dir, patch(
+            "server.jobs.WORKSPACE_ROOT", Path(temp_dir) / "workspace"
+        ), patch("server.jobs.UPLOAD_ROOT", Path(temp_dir) / "uploads"), patch(
+            "server.jobs.history_store.save"
+        ):
+            spec = Path(temp_dir) / "spec.docx"
+            spec.write_bytes(b"spec")
+            self.job.output_path = str(spec)
+            source = Path(temp_dir) / "uploads" / self.job.id / "tender.pdf"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"source")
+            self.manager.generate_email_draft(self.job.id)
+            self.manager.add_email_attachments(
+                self.job.id,
+                [SimpleNamespace(filename="notes.txt", file=io.BytesIO(b"notes"))],
+            )
+            for attachment_id, expected_name, contents in [
+                ("specification_sheet", "Specification Sheet v02.docx", b"spec"),
+                ("source:tender.pdf", "tender.pdf", b"source"),
+                ("uploaded:notes.txt", "notes.txt", b"notes"),
+            ]:
+                path, name = self.manager.email_attachment_file(self.job.id, attachment_id)
+                self.assertEqual((name, path.read_bytes()), (expected_name, contents))
+            self.assertIsNone(self.manager.email_attachment_file(self.job.id, "source:missing.pdf"))
+            self.job.email_draft["available_attachments"].append(
+                {"id": "bad", "name": "../spec.docx", "kind": "source"}
+            )
+            self.assertIsNone(self.manager.email_attachment_file(self.job.id, "bad"))
+            archive = self.manager.email_attachment_zip(
+                self.job.id, ["specification_sheet", "source:tender.pdf", "uploaded:notes.txt"]
+            )
+            with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+                self.assertEqual(zipped.read("Specification Sheet v02.docx"), b"spec")
+                self.assertEqual(zipped.read("tender.pdf"), b"source")
+                self.assertEqual(zipped.read("notes.txt"), b"notes")
+
+    def test_individual_download_checks_owner_and_attachment(self):
+        with TemporaryDirectory() as temp_dir, patch.object(app_module, "job_manager", self.manager):
+            file = Path(temp_dir) / "sheet.docx"
+            file.write_bytes(b"specification")
+            self.job.owner = "buyer"
+            self.job.output_path = str(file)
+            self.job.email_draft = {"available_attachments": [
+                {"id": "specification_sheet", "name": "Specification Sheet", "kind": "specification"}
+            ]}
+            with TestClient(app_module.app) as client:
+                url = f"/api/jobs/{self.job.id}/email-draft/attachments/file"
+                self.assertEqual(client.get(url, params={"attachment_id": "specification_sheet"}).status_code, 401)
+                with patch.object(app_module, "user_from_token", return_value={"id": "buyer", "role": "user"}):
+                    response = client.get(url, params={"attachment_id": "specification_sheet"})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.content, b"specification")
+                    self.assertIn("Specification%20Sheet.docx", response.headers["content-disposition"])
+                    self.assertEqual(client.get(url, params={"attachment_id": "missing"}).status_code, 404)
+                    self.job.owner = "other"
+                    self.assertEqual(client.get(url, params={"attachment_id": "specification_sheet"}).status_code, 404)
 
 
 if __name__ == "__main__":

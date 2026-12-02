@@ -12,6 +12,7 @@ interface Props {
   onNavigate: (tab: WorkspaceTab) => void;
   onNew: () => void;
   onGenerateEmail: () => void;
+  onSearch: () => void;
 }
 
 const navItems: { id: WorkspaceTab; label: string; icon: ReactNode }[] = [
@@ -48,6 +49,7 @@ export default function HistorySidebar({
   onNavigate,
   onNew,
   onGenerateEmail,
+  onSearch,
 }: Props) {
   const navigate = (tab: WorkspaceTab) => {
     onNavigate(tab);
@@ -59,13 +61,13 @@ export default function HistorySidebar({
     <>
       {open && (
         <div
-          className="fixed inset-0 z-30 bg-maroon-950/75 backdrop-blur-sm md:hidden"
+          className="fixed inset-0 z-[60] bg-maroon-950/75 backdrop-blur-sm md:hidden"
           onClick={onClose}
         />
       )}
       <aside
         className={[
-          "z-40 flex shrink-0 flex-col overflow-hidden border-r border-ink-800/80 bg-ink-950/55 backdrop-blur-xl",
+          "theme-sidebar z-[61] flex shrink-0 flex-col overflow-hidden border-r border-ink-800/80 bg-ink-950/55 backdrop-blur-xl",
           "fixed inset-y-0 left-0 transition-transform duration-200",
           "md:sticky md:top-0 md:h-screen md:self-start md:translate-x-0 md:transition-all md:duration-300 md:ease-in-out",
           collapsed ? "md:w-16" : "md:w-72",
@@ -131,6 +133,18 @@ export default function HistorySidebar({
         </p>
         <nav className={`px-2 pb-3 ${collapsed ? "md:px-1" : ""}`}>
           <ul className="space-y-1">
+            <li>
+              <button
+                type="button"
+                onClick={() => { onSearch(); onClose(); }}
+                aria-label="Search runs and directory"
+                title={collapsed ? "Search runs and directory" : undefined}
+                className={`flex w-full items-center gap-3 rounded-lg border border-transparent px-3 py-2.5 text-left font-mono text-xs text-paper-200/90 transition hover:border-ink-700 hover:bg-ink-900 hover:text-paper-50 ${collapsed ? "md:justify-center md:px-1" : ""}`}
+              >
+                <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></svg>
+                <span className={collapsed ? "md:hidden" : ""}>Search runs &amp; directory</span>
+              </button>
+            </li>
             {navItems.map((item) => {
               const active =
                 activeTab === item.id || (item.id === "joblist" && activeTab === "emails");

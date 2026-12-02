@@ -158,7 +158,7 @@ export default function ClientContractorWorkspace({
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Search contractors..."
-                className="w-full rounded-lg border border-ink-700 bg-[#16181E] px-3 py-2.5 pr-9 font-mono text-xs text-paper-50 placeholder:text-paper-200/50 focus:border-rose focus:outline-none"
+                className="directory-search w-full rounded-lg border border-ink-700 bg-ink-900 px-3 py-2.5 pr-9 font-mono text-xs text-paper-50 placeholder:text-paper-200/50 focus:border-rose focus:outline-none"
               />
               {query && (
                 <button
@@ -218,7 +218,7 @@ export default function ClientContractorWorkspace({
           }}
           role="button"
           tabIndex={0}
-          className="mb-4 flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-rose/50 bg-maroon-800/30 px-5 py-4 transition hover:bg-maroon-800/50"
+          className="glass-dropzone mb-4 flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-rose/50 px-5 py-4 transition"
         >
           <div>
             <p className="font-mono text-xs font-semibold text-paper-50">
@@ -252,8 +252,8 @@ export default function ClientContractorWorkspace({
         )}
 
         {reviewRows.length > 0 && (
-          <section className="mb-5 overflow-hidden rounded-xl border border-rose/30 bg-[#16181E]">
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-[#12141A] px-4 py-3">
+          <section className="workspace-card mb-5 overflow-hidden rounded-xl border border-rose/30 bg-ink-900">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-space-900 px-4 py-3">
               <p className="font-mono text-xs font-semibold text-paper-50">Review extracted records</p>
               <button
                 onClick={appendRows}
@@ -265,7 +265,7 @@ export default function ClientContractorWorkspace({
             </div>
             <div className="max-h-[45vh] overflow-auto">
               <table className="w-full min-w-[700px] border-collapse text-left">
-                <thead className="sticky top-0 bg-[#12141A] font-mono text-[10px] uppercase tracking-wider text-paper-200/75">
+                <thead className="sticky top-0 bg-space-900 font-mono text-[10px] uppercase tracking-wider text-paper-200/75">
                   <tr>
                     <th className="px-3 py-2">ID</th>
                     <th className="px-3 py-2">NAME</th>
@@ -273,9 +273,9 @@ export default function ClientContractorWorkspace({
                     <th className="px-3 py-2">SOURCE / ACTIONS</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/5">
+                <tbody className="divide-y divide-ink-700/60">
                   {reviewRows.map((row, index) => (
-                    <tr key={`${row.source}-${index}`} className="align-top hover:bg-white/[0.03]">
+                    <tr key={`${row.source}-${index}`} className="align-top hover:bg-ink-800">
                       <td className="px-3 py-3">
                         <input
                           type="checkbox"
@@ -388,7 +388,7 @@ export default function ClientContractorWorkspace({
 
       {dragging && active && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-[#0D0E12]/90 p-8 backdrop-blur-sm">
-          <div className="w-full max-w-xl rounded-2xl border-2 border-dashed border-rose bg-[#16181E] p-12 text-center">
+          <div className="w-full max-w-xl rounded-2xl border-2 border-dashed border-rose bg-ink-900 p-12 text-center">
             <p className="font-mono text-lg font-semibold text-paper-50">Drop files to extract contractor records</p>
             <p className="mt-3 font-mono text-xs text-paper-200/70">
               .xlsx · .csv · .pdf · .docx · .pptx · .png · .jpg · .jpeg

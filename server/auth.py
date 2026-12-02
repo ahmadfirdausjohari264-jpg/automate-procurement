@@ -1,4 +1,4 @@
-"""Admin-created user accounts with JWT sessions in an httpOnly cookie.
+"""User accounts with JWT sessions in an httpOnly cookie.
 
 Users are stored in ``data/users.json`` (never committed). Passwords are hashed
 with bcrypt. Sessions are signed JWTs carried in an httpOnly cookie, so all
@@ -20,7 +20,7 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -37,10 +37,6 @@ DATA_ROOT = Path("./data")
 STORE_PATH = DATA_ROOT / "users.json"
 
 COOKIE_NAME = "ap_session"
-try:
-    SESSION_DAYS = max(1, min(90, int(os.environ.get("SESSION_DAYS", "7"))))
-except ValueError:
-    SESSION_DAYS = 7
 try:
     PASSWORD_MIN_LENGTH = max(4, int(os.environ.get("PASSWORD_MIN_LENGTH", "4")))
 except ValueError:
@@ -273,13 +269,13 @@ class UserStore:
 
     def _write(self):
         """Write the store atomically so a crash cannot corrupt stored keys."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self._items, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps(self._items, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
             os.chmod(self.path, 0o600)
-        except Exception:
+        except OSError:
             pass
 
     def _migrate_keys(self) -> None:
@@ -382,7 +378,11 @@ class UserStore:
                 "created_at": _now(),
             }
             self._items.append(user)
-            self._write()
+            try:
+                self._write()
+            except OSError:
+                self._items.pop()
+                raise
             return self._public(user)
 
     def set_password(self, user_id: str, password: str) -> Optional[Dict]:
@@ -465,16 +465,23 @@ class UserStore:
 user_store = UserStore()
 
 
-def make_token(user: Dict) -> str:
+def session_expiry(issued_at: int, expires_at: Optional[int] = None) -> int:
+    """Return the next local midnight, capped by any existing token expiry."""
+    next_day = datetime.fromtimestamp(issued_at).date() + timedelta(days=1)
+    midnight = int(datetime.combine(next_day, datetime.min.time()).timestamp())
+    return min(midnight, expires_at) if expires_at is not None else midnight
+
+
+def make_token(user: Dict, issued_at: Optional[int] = None, expires_at: Optional[int] = None) -> str:
     """Sign a short-lived JWT for a user record."""
-    now = datetime.now(timezone.utc)
+    issued = issued_at if issued_at is not None else int(time.time())
     payload = {
         "sub": user["id"],
         "username": user["username"],
         "role": user.get("role", "user"),
         "ver": int(user.get("token_version", 0)),
-        "iat": now,
-        "exp": now + timedelta(days=SESSION_DAYS),
+        "iat": issued,
+        "exp": session_expiry(issued, expires_at),
     }
     return jwt.encode(payload, _secret(), algorithm="HS256")
 
@@ -482,7 +489,11 @@ def make_token(user: Dict) -> str:
 def decode_token(token: str) -> Optional[Dict]:
     """Decode and validate a session token; returns None when invalid/expired."""
     try:
-        return jwt.decode(token, _secret(), algorithms=["HS256"])
+        payload = jwt.decode(token, _secret(), algorithms=["HS256"], options={"require": ["iat", "exp"]})
+        issued_at = int(payload["iat"])
+        if time.time() >= session_expiry(issued_at, int(payload["exp"])):
+            return None
+        return payload
     except Exception:
         return None
 

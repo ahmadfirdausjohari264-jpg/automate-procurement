@@ -256,8 +256,8 @@ export default function VSmartCatalogPanel({
       <div className="flex flex-wrap items-center gap-2">
         <span className={`rounded-lg border px-3 py-2 font-mono text-[9px] ${
           catalogLoadError
-            ? "border-rose/30 bg-rose/5 text-rose-200"
-            : "border-emerald-400/25 bg-emerald-400/5 text-emerald-200"
+            ? "border-danger/30 bg-danger/5 text-danger"
+            : "border-teal/25 bg-teal/5 text-teal"
         }`}>
           {loading
             ? "Loading datasheet memory…"
@@ -283,7 +283,7 @@ export default function VSmartCatalogPanel({
             role="dialog"
             aria-modal="true"
             aria-labelledby="vsmart-catalog-title"
-            className="max-h-[92vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-ink-700 bg-ink-900 p-5 shadow-2xl"
+            className="glass-card max-h-[92vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-ink-700 bg-ink-900 p-5 shadow-2xl"
           >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>

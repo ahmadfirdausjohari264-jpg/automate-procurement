@@ -37,7 +37,9 @@ class VSmartTests(unittest.TestCase):
 
         def assert_no_dynamic_additional_properties(value):
             if isinstance(value, dict):
-                self.assertNotIsInstance(value.get("additionalProperties"), dict)
+                self.assertNotIn("additionalProperties", value)
+                self.assertNotIn("maxItems", value)
+                self.assertNotIn("maxLength", value)
                 for child in value.values():
                     assert_no_dynamic_additional_properties(child)
             elif isinstance(value, list):
@@ -99,6 +101,8 @@ class VSmartTests(unittest.TestCase):
             ),
             patch("server.vsmart_catalog.ProviderClient") as provider_client,
         ):
+            provider_client.return_value.model = "primary-model"
+            provider_client.return_value.spec.fallback_models = ()
             provider_client.return_value.generate_json.side_effect = [
                 json.dumps(response) for response in responses
             ]
@@ -110,6 +114,130 @@ class VSmartTests(unittest.TestCase):
         self.assertEqual(records[0]["specifications"], {"size": "NPS 6"})
         self.assertEqual(records[0]["evidence"], {"size": "Nominal size: NPS 6"})
         self.assertEqual(warnings, ["Second section had no product rows."])
+
+    def test_catalog_document_parsing_falls_back_after_transient_model_failure(self):
+        response = {
+            "records": [{
+                "category": "Gate Valve",
+                "item_name": "Series A",
+                "specifications": [{
+                    "key": "NPS",
+                    "value": "NPS 6",
+                    "evidence": "Nominal size: NPS 6",
+                }],
+            }],
+            "warnings": [],
+        }
+        with (
+            patch(
+                "server.vsmart_catalog._catalog_document_chunks",
+                return_value=[["catalog section"]],
+            ),
+            patch("server.vsmart_catalog.ProviderClient") as provider_client,
+        ):
+            provider_client.return_value.model = "primary-model"
+            provider_client.return_value.spec.fallback_models = ("fallback-model",)
+            provider_client.return_value.generate_json.side_effect = [
+                RuntimeError("503 UNAVAILABLE"),
+                json.dumps(response),
+            ]
+            records, _ = parse_catalog_document(
+                Path("catalog.pdf"), "gemini", "test-key", None
+            )
+
+        provider_client.assert_called_once_with(
+            provider="gemini",
+            api_key="test-key",
+            model=None,
+            timeout_ms=30000,
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(
+            [
+                call.kwargs["model"]
+                for call in provider_client.return_value.generate_json.call_args_list
+            ],
+            ["primary-model", "fallback-model"],
+        )
+
+    def test_catalog_document_parsing_skips_unavailable_fallback_models(self):
+        response = {
+            "records": [{
+                "category": "Gate Valve",
+                "item_name": "Series A",
+                "specifications": [{
+                    "key": "NPS",
+                    "value": "NPS 6",
+                    "evidence": "Nominal size: NPS 6",
+                }],
+            }],
+            "warnings": [],
+        }
+        with (
+            patch(
+                "server.vsmart_catalog._catalog_document_chunks",
+                return_value=[["catalog section"]],
+            ),
+            patch("server.vsmart_catalog.ProviderClient") as provider_client,
+        ):
+            provider_client.return_value.model = "primary-model"
+            provider_client.return_value.spec.fallback_models = (
+                "unavailable-model",
+                "working-model",
+            )
+            provider_client.return_value.generate_json.side_effect = [
+                RuntimeError("503 UNAVAILABLE"),
+                RuntimeError(
+                    "404 NOT_FOUND models/unavailable-model is not found for API version v1."
+                ),
+                json.dumps(response),
+            ]
+            records, _ = parse_catalog_document(
+                Path("catalog.pdf"), "gemini", "test-key", None
+            )
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(
+            [
+                call.kwargs["model"]
+                for call in provider_client.return_value.generate_json.call_args_list
+            ],
+            ["primary-model", "unavailable-model", "working-model"],
+        )
+
+    def test_catalog_document_parsing_keeps_successful_chunks_after_transient_failure(self):
+        response = {
+            "records": [{
+                "category": "Gate Valve",
+                "item_name": "Series A",
+                "specifications": [{
+                    "key": "NPS",
+                    "value": "NPS 6",
+                    "evidence": "Nominal size: NPS 6",
+                }],
+            }],
+            "warnings": [],
+        }
+        with (
+            patch(
+                "server.vsmart_catalog._catalog_document_chunks",
+                return_value=[["first section"], ["second section"]],
+            ),
+            patch("server.vsmart_catalog.ProviderClient") as provider_client,
+        ):
+            provider_client.return_value.model = "primary-model"
+            provider_client.return_value.spec.fallback_models = ()
+            provider_client.return_value.generate_json.side_effect = [
+                json.dumps(response),
+                RuntimeError("503 UNAVAILABLE"),
+            ]
+            records, warnings = parse_catalog_document(
+                Path("catalog.pdf"), "gemini", "test-key", None
+            )
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Section 2/2 was skipped", warnings[0])
 
     def test_catalog_csv_import_normalizes_spec_headers_and_keeps_source_evidence(self):
         with TemporaryDirectory() as temp_dir:

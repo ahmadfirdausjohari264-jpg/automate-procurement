@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { downloadVersionUrl } from "../api";
 import type { Job } from "../types";
 
@@ -18,27 +19,44 @@ function fmtTs(ts: string): string {
  * (downloadable as a zip snapshot) plus the append-only audit trail of what
  * happened to this run and when.
  */
-export default function VersionsAudit({
-  job,
-  onNextStep,
-}: {
-  job: Job;
-  onNextStep: () => void;
-}) {
+export default function VersionsAudit({ job }: { job: Job }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const versions = job.versions ?? [];
   const audit = job.audit ?? [];
   const latestTag = versions.length > 0 ? versions[versions.length - 1].tag : null;
 
   return (
-    <div className="rounded-2xl border border-ink-700 bg-ink-900/70 p-6">
-      <div className="flex items-center justify-between">
-        <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">
-          Versions &amp; audit trail
-        </p>
-        {latestTag && (
-          <span className="font-mono text-[11px] text-teal">current: {latestTag}</span>
-        )}
-      </div>
+    <>
+      <button
+        type="button"
+        onClick={() => dialogRef.current?.showModal()}
+        className="rounded-lg border border-ink-700 px-3 py-2 font-mono text-xs text-paper-200/80 transition hover:border-red/50 hover:text-paper-50"
+      >
+        Version History{latestTag ? ` (${latestTag})` : ""}
+      </button>
+      <dialog
+        ref={dialogRef}
+        aria-labelledby="versions-audit-title"
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            dialogRef.current?.close();
+          }
+        }}
+        className="glass-card m-auto max-h-[85vh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-2xl border border-ink-700 bg-ink-950 p-6 text-paper-50 shadow-2xl backdrop:bg-black/65"
+      >
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <h2 id="versions-audit-title" className="font-mono text-xs uppercase tracking-wide text-paper-200/85">
+              Versions &amp; audit trail
+            </h2>
+            {latestTag && <p className="mt-1 font-mono text-[11px] text-teal">current: {latestTag}</p>}
+          </div>
+          <button type="button" onClick={() => dialogRef.current?.close()} aria-label="Close version history" className="rounded-md border border-ink-700 px-3 py-2 font-mono text-xs text-paper-200 hover:text-paper-50">
+            Close
+          </button>
+        </div>
 
       {versions.length > 0 && (
         <ul className="mt-4 space-y-2">
@@ -91,15 +109,10 @@ export default function VersionsAudit({
         </ul>
       )}
 
-      <div className="mt-6 flex justify-end border-t border-ink-700/70 pt-4">
-        <button
-          type="button"
-          onClick={onNextStep}
-          className="rounded-lg bg-maroon px-4 py-2.5 font-mono text-xs font-semibold text-paper-50 transition hover:bg-maroon-light"
-        >
-          Generate Email <span aria-hidden="true">→</span>
-        </button>
-      </div>
-    </div>
+      {versions.length === 0 && audit.length === 0 && (
+        <p className="mt-5 font-mono text-xs text-paper-200/80">No version history or audit events yet.</p>
+      )}
+      </dialog>
+    </>
   );
 }

@@ -100,9 +100,9 @@ const initialBid = (): VSmartBid => ({
   evidence_note: "",
 });
 
-const panelClass = "rounded-2xl border border-ink-700 bg-ink-900/70 p-5";
+const panelClass = "glass-card rounded-2xl border border-ink-700 bg-ink-900/70 p-5";
 const fieldClass = "w-full rounded-lg border border-ink-700 bg-ink-950/70 px-3 py-2 font-sans text-sm text-paper-50 placeholder:text-paper-200/40 focus:border-rose focus:outline-none";
-const labelClass = "mb-1.5 block font-mono text-[10px] uppercase tracking-wide text-paper-200/75";
+const labelClass = "functional-label mb-1.5 block font-mono text-[10px] uppercase tracking-wide text-paper-200/75";
 const buttonClass = "rounded-lg border border-ink-700 px-3 py-2 font-mono text-[10px] text-paper-200/90 transition hover:border-rose/50 hover:text-paper-50 disabled:cursor-not-allowed disabled:opacity-50";
 const TEMPORARY_CASE_SESSION_KEY = "vsmart-unsaved-case-marker";
 const WIZARD_STEPS = [
@@ -596,7 +596,7 @@ export default function VSmart({
               A guided document-to-RFQ assistant. Review extracted values with an engineer before procurement.
             </p>
           </div>
-          <span className="rounded-full border border-amber-300/30 bg-amber-300/5 px-3 py-1 font-mono text-[10px] uppercase tracking-wide text-amber-200">
+          <span className="approval-badge rounded-full border px-3 py-1 font-mono text-[10px] uppercase tracking-wide">
             Human approval required
           </span>
         </div>
@@ -620,7 +620,7 @@ export default function VSmart({
           </select>
           <button type="button" className={buttonClass} onClick={createCase} disabled={busy || loading || documentParsing || aiAnalyzing}>NEW CASE</button>
           <button type="button" className="rounded-lg bg-maroon px-3 py-2 font-mono text-[10px] font-semibold text-paper-50 hover:bg-maroon-light disabled:opacity-50" onClick={() => void saveCase()} disabled={busy || loading || documentParsing || aiAnalyzing}>{busy ? "SAVING…" : "SAVE CASE"}</button>
-          <span className={`font-mono text-[9px] ${caseHasUnsavedChanges ? "text-amber-400" : "text-emerald-400"}`}>
+          <span className={`font-mono text-[9px] ${caseHasUnsavedChanges ? "unsaved-status font-semibold" : "text-emerald-400"}`}>
             {caseHasUnsavedChanges
               ? "UNSAVED DRAFT · Will be discarded if not saved"
               : `Saved ${activeCase?.updated_at.replace("T", " ")}`}

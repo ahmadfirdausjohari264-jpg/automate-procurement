@@ -5,14 +5,48 @@ record (``data/workspaces/<job_id>/job.json``) per run so past ITBs can be
 reopened — and their specification sheet downloaded — after a backend restart.
 """
 import json
+import logging
+import os
 import shutil
+import tempfile
 import threading
+import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 
 DATA_ROOT = Path("./data")
 WORKSPACE_ROOT = DATA_ROOT / "workspaces"
 INDEX_PATH = DATA_ROOT / "history.json"
+
+
+class HistoryStorageError(RuntimeError):
+    """A history record could not be read or saved."""
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HistoryStorageError(f"Could not read history data: {path}") from exc
+
+
+def _write_json(path: Path, value) -> None:
+    temp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False,
+        ) as temp:
+            temp_path = Path(temp.name)
+            json.dump(value, temp, indent=2)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp_path, path)
+    except (OSError, TypeError, ValueError) as exc:
+        raise HistoryStorageError(f"Could not save history data: {path}") from exc
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
 
 
 def _title_and_subtitle(job) -> tuple:
@@ -48,25 +82,30 @@ class HistoryStore:
         self.workspace_root = Path(workspace_root) if workspace_root else WORKSPACE_ROOT
         self.index_path = Path(index_path) if index_path else INDEX_PATH
         self._lock = threading.Lock()
-        self._index: List[Dict] = self._read_index()
+        self._index_error: Optional[HistoryStorageError] = None
+        try:
+            self._index: List[Dict] = self._read_index()
+        except HistoryStorageError as exc:
+            logging.getLogger(__name__).exception("Could not load history index")
+            self._index = []
+            self._index_error = exc
+
+    def _require_index(self):
+        if self._index_error is not None:
+            raise self._index_error
 
     def _read_index(self) -> List[Dict]:
-        """Read the index file, returning an empty list if missing or corrupt."""
-        try:
-            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, list) else []
-        except Exception:
+        """Read the index file, reporting corrupt or unreadable data."""
+        if not self.index_path.exists():
             return []
+        raw = _read_json(self.index_path)
+        if not isinstance(raw, list):
+            raise HistoryStorageError(f"Invalid history index: {self.index_path}")
+        return raw
 
-    def _write_index(self):
+    def _write_index(self, index):
         """Persist the in-memory index to disk."""
-        try:
-            self.index_path.parent.mkdir(parents=True, exist_ok=True)
-            self.index_path.write_text(
-                json.dumps(self._index, indent=2), encoding="utf-8"
-            )
-        except Exception:
-            pass
+        _write_json(self.index_path, index)
 
     def save(self, job):
         """Persist a job's full record and upsert its index entry."""
@@ -108,22 +147,31 @@ class HistoryStore:
         })
 
         with self._lock:
+            self._require_index()
             workspace = self.workspace_root / job.id
+            record_path = workspace / "job.json"
+            previous = _read_json(record_path) if record_path.exists() else None
+            _write_json(record_path, record)
+            index = [e for e in self._index if e.get("id") != job.id]
+            index.insert(0, entry)
             try:
-                workspace.mkdir(parents=True, exist_ok=True)
-                (workspace / "job.json").write_text(
-                    json.dumps(record, indent=2), encoding="utf-8"
-                )
-            except Exception:
-                pass
-            self._index = [e for e in self._index if e.get("id") != job.id]
-            self._index.insert(0, entry)
-            self._write_index()
+                self._write_index(index)
+            except HistoryStorageError:
+                try:
+                    if previous is None:
+                        record_path.unlink()
+                    else:
+                        _write_json(record_path, previous)
+                except (OSError, HistoryStorageError):
+                    logging.getLogger(__name__).exception("Could not roll back history record %s", record_path)
+                raise
+            self._index = index
         return entry
 
     def list(self, owner: Optional[str] = None) -> List[Dict]:
         """Return history entries, newest first, optionally for one owner only."""
         with self._lock:
+            self._require_index()
             items = list(self._index)
         if owner is None:
             return items
@@ -132,10 +180,12 @@ class HistoryStore:
     def load(self, job_id: str) -> Optional[Dict]:
         """Return a job's full persisted record, or None if unknown."""
         path = self.workspace_root / job_id / "job.json"
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        if not path.exists():
             return None
+        record = _read_json(path)
+        if not isinstance(record, dict):
+            raise HistoryStorageError(f"Invalid history record: {path}")
+        return record
 
     def rename(self, job_id: str, title: str) -> Optional[Dict]:
         """Set a custom title for a history entry and persist the change."""
@@ -143,35 +193,52 @@ class HistoryStore:
         if not title:
             return None
         with self._lock:
+            self._require_index()
             entry = next((e for e in self._index if e.get("id") == job_id), None)
             if entry is None:
                 return None
-            entry["title"] = title
-            self._write_index()
-
-        # Keep the full record in sync so the name survives a reload.
-        record_path = self.workspace_root / job_id / "job.json"
-        try:
-            rec = json.loads(record_path.read_text(encoding="utf-8"))
+            entry = {**entry, "title": title}
+            index = [entry if e.get("id") == job_id else e for e in self._index]
+            record_path = self.workspace_root / job_id / "job.json"
+            rec = _read_json(record_path)
             rec["title"] = title
-            record_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+            _write_json(record_path, rec)
+            self._write_index(index)
+            self._index = index
         return entry
 
     def delete(self, job_id: str) -> bool:
         """Remove a job from the index, disk record and workspace. Returns success."""
         with self._lock:
+            self._require_index()
             before = len(self._index)
-            self._index = [e for e in self._index if e.get("id") != job_id]
-            removed = len(self._index) != before
-            self._write_index()
-        workspace = self.workspace_root / job_id
-        try:
-            if workspace.exists():
-                shutil.rmtree(workspace, ignore_errors=True)
-        except Exception:
-            pass
+            index = [e for e in self._index if e.get("id") != job_id]
+            removed = len(index) != before
+            if not removed:
+                return False
+            workspace = self.workspace_root / job_id
+            staged = workspace.with_name(f".{workspace.name}.delete-{uuid.uuid4().hex}")
+            try:
+                exists = workspace.exists()
+                if exists:
+                    workspace.rename(staged)
+            except OSError as exc:
+                raise HistoryStorageError(f"Could not stage history deletion: {workspace}") from exc
+            try:
+                self._write_index(index)
+            except HistoryStorageError:
+                if exists:
+                    try:
+                        staged.rename(workspace)
+                    except OSError as exc:
+                        raise HistoryStorageError(f"Could not restore staged history data: {staged}") from exc
+                raise
+            self._index = index
+            if exists:
+                try:
+                    shutil.rmtree(staged)
+                except OSError as exc:
+                    raise HistoryStorageError(f"History entry removed, but cleanup failed: {staged}") from exc
         return removed
 
 

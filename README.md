@@ -23,13 +23,21 @@ copy-ready quotation request email.
 - Keep saved runs in the **JobList history** drawer rather than the navigation
   sidebar. The completed JobList's **Generate Email** step opens a free composer:
   write from scratch or optionally generate a suggestion, edit To/CC/BCC, subject,
-  body, and attachments, then save or copy the draft. Emails are never sent
-  automatically.
+  body, and attachments, then save or copy the draft. Attachments can be downloaded
+  individually or packaged as a ZIP; emails are never sent automatically.
+  The requirements list is scrollable and can be collapsed manually; its checkboxes
+  control email inclusion, not approval. Line items expand naturally, except in
+  fullscreen where their list is scrollable.
+  The attachments card starts collapsed and can be opened manually; its dropzone
+  can also be collapsed independently. The summary counts files selected for the ZIP.
+  On desktop, tender details and the checklist stack on the left, with line items
+  on the right. The full-width preview follows, with the format preset in its
+  header and an email body that grows with its contents.
 
 ## Requirements
 
 - Python 3.10+ (developed on 3.14)
-- Node.js 18+ (for the web UI)
+- Node.js 20.19+ on the 20.x line, or 22.12+ on supported newer lines (for the web UI)
 - A Gemini API key: https://aistudio.google.com/apikey
 
 ## Setup
@@ -83,6 +91,82 @@ Then open **http://localhost:5173** (Vite proxies `/api` → `:8000`):
 4. When done: **Download specification sheet (.docx)** and copy the generated **quotation email**.
 
 To build the frontend for production: `cd web; npm run build` (output in `web/dist`).
+Run the frontend tests with `cd web; npm test`.
+
+The **Ask away** toolbar opens the Gemini procurement assistant. Add a personal
+Gemini API key in Settings before sending a question; the key stays on the
+backend. Your messages and recent conversation are sent to Gemini and may use
+API quota. Documents and drafts are not included automatically: paste only text
+you are permitted to share. Review the response before relying on it; the
+assistant does not make changes or send emails. Chat history stays in the
+current page session and is cleared on reload or sign-out. Long conversations
+send only recent turns. Minimize the chat to a bar and reopen it without losing
+the current conversation. Search saved runs and directory entries from the sidebar.
+
+Press **Ctrl+F** (or **Command+F** on macOS) to toggle fullscreen, including while
+editing a field. This replaces the browser's Find shortcut in the app. Press
+**Esc** to exit fullscreen. Browser or embedding restrictions may block fullscreen.
+
+## Accounts and sessions
+
+Anyone who can reach the sign-in page can create a regular user account. New accounts
+do not have administrator privileges, but can access the application's regular-user
+features; restrict network access if public registration is not appropriate.
+Administrators can reset passwords; the Forgot Password link directs users to an
+administrator because email-based recovery is not configured. Create the first admin
+using the CLI or the `ADMIN_USERNAME` and `ADMIN_PASSWORD` environment variables
+before allowing registrations; environment bootstrapping runs only when no users exist.
+Sessions expire at the next midnight in the backend server's local time,
+regardless of activity or the user's local time. Sign in again after midnight.
+
+The email composer warns before leaving unsaved changes or closing the page.
+Session expiry still signs you out without waiting for confirmation. Standalone
+composer attachments are held only in the current browser session and must be
+selected again after reloading, even after saving the draft; uncommitted BCC
+input and the temporary manual BCC mode are not saved.
+
+Queued or running JobList runs that were interrupted by a backend restart are
+marked interrupted. Open the run and choose Retry to process its original uploads
+manually using your saved provider key; it does not restart automatically. This
+recovery mechanism assumes a single backend process, not multiple workers.
+History storage errors are reported in the interface; check the server logs and
+available disk space before retrying.
+
+## Offline backup and restore
+
+Backups include `data`, `outputs`, and the root `.env` if present, including
+private documents, account data, and secrets. They are **not encrypted**:
+choose a private, encrypted location and never commit or share the backup.
+Browser-only drafts and theme preferences are not included. If `AUTH_SECRET`
+is set outside `.env`, preserve that exact value separately in secure storage;
+it is required to decrypt saved AI keys.
+
+Stop the backend, frontend and any CLI processes that can modify data before
+creating or restoring a backup. The flag below is your confirmation, not an
+automatic check. From the repository root, choose a **new**, non-existing folder
+outside the repository (its parent must already exist):
+
+```powershell
+python -m server.backup create "C:\PrivateBackups\vsmart-backup" --server-stopped
+python -m server.backup restore "C:\PrivateBackups\vsmart-backup" "C:\PrivateBackups\vsmart-restore" --server-stopped
+```
+
+Restore verifies file checksums and writes only into the new staging folder; it
+does not replace the live application. With all processes still stopped, move
+the existing `data`, `outputs`, and `.env` out of the repository to a safe
+location, then move the corresponding restored items into the repository root.
+Keep the old copies until the restored application is verified. Restore the
+original external `AUTH_SECRET`, if applicable, before starting the backend.
+A failed operation may leave an incomplete destination folder; inspect and
+remove it before retrying with that name.
+
+The dashboard theme switcher offers a clean light theme, dark theme and
+system mode. The selected preference is saved in the browser; system mode follows
+the device setting. Dashboard and composer cards use understated neutral surfaces,
+with crimson reserved for primary actions and focus. Theme changes use a 750 ms
+circular reveal where supported, and switch instantly for reduced motion or
+browsers without View Transitions. The saved preference is applied in the page
+head before the app loads; changing themes does not require a server request.
 
 ## CLI
 
@@ -116,7 +200,7 @@ python cli.py run-all
 | `ALLOWED_ORIGINS` | prod | comma-separated credentialed CORS origins; wildcards are ignored |
 | `COOKIE_SECURE` | no | auto-detects HTTPS; set `true` when TLS terminates at a proxy |
 | `COOKIE_SAMESITE` | no | `strict` (default), `lax` or `none` |
-| `PASSWORD_MIN_LENGTH` | no | defaults to 8 (cannot be lower) |
+| `PASSWORD_MIN_LENGTH` | no | admin-created accounts and password resets default to 4; self-registration requires at least 8 characters, a letter and a number, or this minimum if higher |
 | `MAX_UPLOAD_FILE_MB` | no | per-file limit, default 100 |
 | `MAX_UPLOAD_TOTAL_MB` | no | per-request limit, default 250 |
 | `MAX_UPLOAD_FILES` | no | files per job, default 100 |
@@ -146,9 +230,14 @@ outputs/           Generated documents (gitignored)
   in `data/history.json` + `data/workspaces/<job_id>/job.json`. Reopen any past run to view its
   line items, RFQ email and download its spec sheet; hover an entry to **rename** or **delete**
   it (delete removes the stored workspace too).
-- **Add files to a finished run**: the results panel has an "add files to this ITB" box.
+- **Add files to a finished run**: use "+ Add Files to ITB" above the results.
   Uploading extra documents/screenshots reprocesses *only the new (or changed) files* with
   Gemini and merges their line items into the existing run, then rebuilds the spec sheet
   and RFQ email — no need to re-run the whole folder. Per-file content hashes (stored in the
   job config) avoid double-processing, so a re-uploaded file with new content is picked up.
+- The pipeline log collapses when a run completes. Open **Version History** above the
+  results to inspect audit events or download earlier snapshots; **Generate Email**
+  remains available below the results.
+- A completed run replaces the upload area with an active-ITB strip; use **Expand
+  Drop Zone** or **New Upload / Re-upload** to reopen the upload controls.
 - The RFQ email is generated deterministically (no API calls) — one email covering all line items.

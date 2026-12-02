@@ -9,14 +9,18 @@ import {
   listHistory,
   logout as apiLogout,
   renameHistory,
+  retryInterruptedJob,
+  type AuthSession,
 } from "./api";
 import AddFiles from "./components/AddFiles";
 import AdminHistory from "./components/AdminHistory";
 import AiSettings from "./components/AiSettings";
+import AssistantChat from "./components/AssistantChat";
 import ClientContractorWorkspace from "./components/ClientContractorWorkspace";
 import Dashboard from "./components/Dashboard";
 import DropZone from "./components/DropZone";
 import EmailDraftPage from "./components/EmailDraftPage";
+import { useDraftLeaveWarning } from "./useDraftLeaveWarning";
 import GenerateEmailView from "./components/GenerateEmailView";
 import HistoryDrawer from "./components/HistoryDrawer";
 import HistorySidebar from "./components/HistorySidebar";
@@ -25,6 +29,7 @@ import Login from "./components/Login";
 import Results from "./components/Results";
 import RfqEmails from "./components/RfqEmails";
 import SettingsPanel, { parseSkipList } from "./components/SettingsPanel";
+import ThemeSwitcher, { useTheme } from "./components/ThemeSwitcher";
 import UsersAdmin from "./components/UsersAdmin";
 import VSmart from "./components/VSmart";
 import VersionsAudit from "./components/VersionsAudit";
@@ -48,6 +53,8 @@ function formatBytes(bytes: number): string {
 
 type TabId = "dashboard" | "joblist" | "directory" | "vsmart" | "emails" | "settings" | "generate-email";
 const WORKSPACE_STATE_KEY = "procurement-workspace-state-v1";
+const SESSION_EXPIRY_KEY = "procurement-session-expiry";
+const EXPIRED_MESSAGE = "Session expired. Please sign in again.";
 const TAB_IDS: TabId[] = [
   "dashboard",
   "joblist",
@@ -92,10 +99,15 @@ const PROVIDER_LABELS: Record<string, string> = {
  * the JobList history drawer.
  */
 export default function App() {
+  const theme = useTheme();
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [job, setJob] = useState<Job | null>(null);
+  const [addedFiles, setAddedFiles] = useState<{ jobId: string; count: number } | null>(null);
+  const [expandedUploadJobId, setExpandedUploadJobId] = useState<string | null>(null);
   const [pollId, setPollId] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -111,6 +123,8 @@ export default function App() {
   const [skipFiles, setSkipFiles] = useState("");
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
   const [tab, setTab] = useState<TabId>(() => readWorkspaceState().tab);
+  const [standaloneDraftDirty, setStandaloneDraftDirty] = useState(false);
+  const [jobDraftDirty, setJobDraftDirty] = useState(false);
   const [vsmartHandoff, setVsmartHandoff] = useState<VSmartComposerHandoff | null>(null);
   const [showEmailDraft, setShowEmailDraft] = useState(
     () => readWorkspaceState().showEmailDraft,
@@ -123,6 +137,15 @@ export default function App() {
   const [directorySearchSeed, setDirectorySearchSeed] = useState("");
   const globalSearchRef = useRef<HTMLInputElement>(null);
   const profileMenuRef = useRef<HTMLDivElement>(null);
+
+  const confirmDraftLeave = useDraftLeaveWarning(standaloneDraftDirty || jobDraftDirty);
+  const activeDraftDirty =
+    (tab === "generate-email" && standaloneDraftDirty)
+    || (tab === "joblist" && showEmailDraft && jobDraftDirty);
+  const navigate = (next: TabId) => {
+    if (next !== tab && !confirmDraftLeave(activeDraftDirty)) return;
+    setTab(next);
+  };
 
   // Total size of the selected files, shown in the file summary bar.
   const totalSize = useMemo(() => files.reduce((sum, f) => sum + f.size, 0), [files]);
@@ -151,11 +174,6 @@ export default function App() {
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        globalSearchRef.current?.focus();
-        setSearchOpen(true);
-      }
       if (event.key === "Escape") {
         setSearchOpen(false);
         setProfileOpen(false);
@@ -165,6 +183,10 @@ export default function App() {
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
   }, []);
+
+  useEffect(() => {
+    if (searchOpen) globalSearchRef.current?.focus();
+  }, [searchOpen]);
 
   // Every account must save its own AI key before using the system. Supplier
   // search pinned to Gemini additionally needs a personal Gemini key.
@@ -201,15 +223,56 @@ export default function App() {
     }
   }, []);
 
+  const clearAuthState = useCallback(() => {
+    setUser(null);
+    setExpiresAt(null);
+    setHistory([]);
+    setJob(null);
+    setAddedFiles(null);
+    setPollId(null);
+    setShowEmailDraft(false);
+    setFiles([]);
+    setVsmartHandoff(null);
+    setError(null);
+    setBusy(false);
+    setSkipFiles("");
+    setQuota(null);
+    setGlobalSearch("");
+    setDirectorySearchSeed("");
+    setSearchOpen(false);
+    setProfileOpen(false);
+    setSidebarOpen(false);
+    setHistoryOpen(false);
+    setTab("dashboard");
+    setInitialJobId(null);
+    setWorkspaceRestored(false);
+    localStorage.removeItem(WORKSPACE_STATE_KEY);
+  }, []);
+
+  const acceptSession = useCallback((session: AuthSession) => {
+    localStorage.setItem(SESSION_EXPIRY_KEY, String(session.expires_at));
+    setExpiresAt(session.expires_at);
+    setAuthNotice(null);
+    setUser(session.user);
+  }, []);
+
   // Resolve the current session on mount; show login until it succeeds.
   // `getCurrentUser` never rejects and gives up after a short timeout, so this
   // can never leave the UI stuck on "checking session…".
   useEffect(() => {
     let cancelled = false;
     getCurrentUser()
-      .then((u) => {
+      .then((session) => {
         if (cancelled) return;
-        setUser(u);
+        if (session) {
+          acceptSession(session);
+        } else {
+          const previousExpiry = Number(localStorage.getItem(SESSION_EXPIRY_KEY));
+          if (previousExpiry > 0 && Date.now() >= previousExpiry * 1000) {
+            setAuthNotice(EXPIRED_MESSAGE);
+          }
+          localStorage.removeItem(SESSION_EXPIRY_KEY);
+        }
         setAuthChecked(true);
       })
       .catch(() => {
@@ -218,7 +281,57 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [acceptSession]);
+
+  useEffect(() => {
+    if (!user || expiresAt === null) return;
+    const expire = () => {
+      window.clearTimeout(timer);
+      const remaining = expiresAt * 1000 - Date.now();
+      if (remaining > 0) {
+        timer = window.setTimeout(expire, remaining);
+        return;
+      }
+      const currentExpiry = localStorage.getItem(SESSION_EXPIRY_KEY);
+      if (currentExpiry && currentExpiry !== String(expiresAt)) {
+        getCurrentUser().then((session) => {
+          if (session) acceptSession(session);
+          else clearAuthState();
+        });
+        return;
+      }
+      if (localStorage.getItem(SESSION_EXPIRY_KEY) === String(expiresAt)) {
+        localStorage.removeItem(SESSION_EXPIRY_KEY);
+      }
+      clearAuthState();
+      setAuthNotice(EXPIRED_MESSAGE);
+    };
+    let timer = window.setTimeout(expire, Math.max(0, expiresAt * 1000 - Date.now()));
+    const onVisible = () => { if (document.visibilityState === "visible") expire(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [user, expiresAt, clearAuthState, acceptSession]);
+
+  useEffect(() => {
+    const syncSession = (event: StorageEvent) => {
+      if (event.key !== SESSION_EXPIRY_KEY) return;
+      if (!event.newValue) {
+        const expired = Number(event.oldValue) > 0 && Date.now() >= Number(event.oldValue) * 1000;
+        clearAuthState();
+        if (expired) setAuthNotice(EXPIRED_MESSAGE);
+      } else {
+        clearAuthState();
+        getCurrentUser().then((session) => {
+          if (session) acceptSession(session);
+        });
+      }
+    };
+    window.addEventListener("storage", syncSession);
+    return () => window.removeEventListener("storage", syncSession);
+  }, [acceptSession, clearAuthState]);
 
   // Load history once signed in.
   useEffect(() => {
@@ -330,6 +443,7 @@ export default function App() {
 
   /** Merge newly dropped files into the list, skipping duplicate names. */
   const onFiles = (incoming: File[]) => {
+    if (!confirmDraftLeave(activeDraftDirty || jobDraftDirty)) return false;
     const merged = [...files];
     const seen = new Set(files.map((f) => f.name));
     for (const f of incoming) {
@@ -342,11 +456,13 @@ export default function App() {
     setJob(null);
     setShowEmailDraft(false);
     setError(null);
+    return true;
   };
 
   /** Upload the selected files and start a processing job. */
   const process = async () => {
     if (!files.length) return;
+    if (!confirmDraftLeave(activeDraftDirty || jobDraftDirty)) return;
     setBusy(true);
     setError(null);
     setJob(null);
@@ -365,6 +481,7 @@ export default function App() {
 
   /** Open a saved run from the sidebar and show its results. */
   const openHistory = async (id: string) => {
+    if (!confirmDraftLeave(activeDraftDirty || jobDraftDirty)) return;
     setError(null);
     setShowEmailDraft(false);
     setSidebarOpen(false);
@@ -378,6 +495,7 @@ export default function App() {
 
   /** Delete a saved run from history. */
   const removeHistory = async (id: string) => {
+    if (job?.id === id && !confirmDraftLeave(jobDraftDirty)) return;
     try {
       await deleteHistory(id);
       if (job?.id === id) setJob(null);
@@ -398,14 +516,32 @@ export default function App() {
   };
 
   /** Set up polling for an incremental reprocess after files were added. */
-  const onFilesAdded = (updated: Job) => {
+  const onFilesAdded = (updated: Job, count: number) => {
+    setAddedFiles({ jobId: updated.id, count });
     setJob(updated);
     setShowEmailDraft(false);
     setPollId(updated.id);
   };
 
+  const retryInterrupted = async () => {
+    if (!job || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await retryInterruptedJob(job.id);
+      setJob(updated);
+      setPollId(updated.id);
+      await loadHistory();
+    } catch (cause) {
+      reportError(cause instanceof Error ? cause.message : "Could not retry the interrupted run.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   /** Start a fresh run: clear the current selection and results. */
   const startNew = () => {
+    if (!confirmDraftLeave(activeDraftDirty || jobDraftDirty)) return;
     setFiles([]);
     setJob(null);
     setShowEmailDraft(false);
@@ -417,24 +553,25 @@ export default function App() {
 
   /** Sign out: clear the session cookie and reset app state. */
   const signOut = async () => {
+    if (!confirmDraftLeave(standaloneDraftDirty || jobDraftDirty)) return;
     try {
       await apiLogout();
-    } catch {
-      /* ignore — cookie may already be gone */
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not sign out. Please try again.");
+      return;
     }
-    setUser(null);
-    setHistory([]);
-    setJob(null);
-    setShowEmailDraft(false);
-    setFiles([]);
-    setTab("dashboard");
-    setInitialJobId(null);
-    setWorkspaceRestored(false);
-    localStorage.removeItem(WORKSPACE_STATE_KEY);
+    localStorage.removeItem(SESSION_EXPIRY_KEY);
+    setAuthNotice(null);
+    clearAuthState();
   };
 
   const done = job?.status === "done";
+  useEffect(() => {
+    if (job?.status === "done") setExpandedUploadJobId(null);
+  }, [job?.id, job?.status]);
+  const uploadOpen = !done || expandedUploadJobId === job?.id;
   const openEmailFromDirectory = () => {
+    if (!confirmDraftLeave(activeDraftDirty)) return;
     setError(null);
     setSidebarOpen(false);
     if (!job || !done) {
@@ -446,6 +583,7 @@ export default function App() {
     setTab("joblist");
   };
   const openStandaloneEmailComposer = () => {
+    if (tab !== "generate-email" && !confirmDraftLeave(activeDraftDirty)) return;
     setError(null);
     setSidebarOpen(false);
     setTab("generate-email");
@@ -494,7 +632,7 @@ export default function App() {
     );
   }
   if (!user) {
-    return <Login onSuccess={setUser} />;
+    return <Login onSuccess={acceptSession} notice={authNotice} themeSwitcher={<ThemeSwitcher preference={theme.preference} onSelect={theme.selectTheme} />} />;
   }
   if (!workspaceRestored) {
     return (
@@ -505,7 +643,14 @@ export default function App() {
   }
 
   return (
-    <div className="flex min-h-screen bg-grid">
+    <div className={`workspace-shell isolate flex min-h-screen bg-grid ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      <div aria-hidden="true" className="ambient-orbs"><span /><span /></div>
+      <div aria-hidden="true" className={`workspace-watermark ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+        <div className="workspace-watermark-logo">
+          <div className="workspace-watermark-orbit"><div className="workspace-watermark-glow" /></div>
+          <div className="workspace-watermark-image" />
+        </div>
+      </div>
       <HistorySidebar
         activeTab={tab}
         open={sidebarOpen}
@@ -513,15 +658,74 @@ export default function App() {
         running={running}
         onClose={() => setSidebarOpen(false)}
         onToggle={() => setSidebarCollapsed((collapsed) => !collapsed)}
-        onNavigate={setTab}
+        onNavigate={navigate}
         onNew={startNew}
         onGenerateEmail={openStandaloneEmailComposer}
+        onSearch={() => setSearchOpen(true)}
       />
 
+      {searchOpen && (
+        <div className="fixed inset-0 z-[80] flex items-start justify-center bg-black/55 px-4 pt-24" onClick={() => setSearchOpen(false)}>
+          <div role="dialog" aria-modal="true" aria-label="Search runs and directory" className="w-full max-w-lg rounded-xl border border-ink-700 bg-ink-900 p-4 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center gap-2">
+              <input
+                ref={globalSearchRef}
+                value={globalSearch}
+                onChange={(event) => setGlobalSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || !globalSearch.trim()) return;
+                  event.preventDefault();
+                  if (matchingHistory[0]) {
+                    void openHistory(matchingHistory[0].id);
+                  } else {
+                    setDirectorySearchSeed(globalSearch);
+                    navigate("directory");
+                  }
+                  setSearchOpen(false);
+                }}
+                placeholder="Search runs or directory..."
+                aria-label="Search runs or directory"
+                className="h-10 min-w-0 flex-1 rounded-lg border border-ink-700 bg-ink-950 px-3 font-sans text-sm text-paper-50 outline-none focus:border-red/70"
+              />
+              <button type="button" onClick={() => setSearchOpen(false)} aria-label="Close search" className="rounded-lg px-2 py-1 text-xl text-paper-200 hover:text-paper-50">×</button>
+            </div>
+            {globalSearch.trim() && (
+              <div className="mt-2 space-y-1">
+                {matchingHistory.map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      setSearchOpen(false);
+                      setGlobalSearch("");
+                      void openHistory(item.id);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition hover:bg-ink-800"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-teal" />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-paper-50">{item.title}</span>
+                    <span className="font-mono text-[9px] text-paper-200/50">saved run</span>
+                  </button>
+                ))}
+                <button
+                  onClick={() => {
+                    setDirectorySearchSeed(globalSearch);
+                    navigate("directory");
+                    setSearchOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-mono text-[11px] text-paper-200/80 transition hover:bg-ink-800 hover:text-paper-50"
+                >
+                  <span className="text-red">↳</span> Search the Client / Contractor List
+                </button>
+                {matchingHistory.length === 0 && <p className="px-3 py-2 font-mono text-[10px] text-paper-200/50">No saved runs match. Search the directory instead.</p>}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       <div className="min-w-0 flex-1">
-        <header className="sticky top-0 z-30 border-b border-ink-700/80 bg-space-950/85 backdrop-blur-xl">
-          <div className="flex min-h-[68px] items-center justify-between gap-4 px-4 sm:px-6">
-            <div className="flex min-w-0 items-center gap-4">
+        <header className="theme-nav sticky top-0 z-30 border-b border-ink-700/80 bg-space-950/85 backdrop-blur-xl">
+          <div className="flex min-h-[68px] items-center justify-between gap-2 px-4 sm:gap-4 sm:px-6">
+            <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-4">
               <button
                 onClick={() => setSidebarOpen(true)}
                 className="flex h-7 w-7 items-center justify-center rounded border border-ink-700 text-paper-200/90 transition hover:border-rose/50 hover:text-rose md:hidden"
@@ -532,82 +736,13 @@ export default function App() {
                   <path d="M3 6h18M3 12h18M3 18h18" />
                 </svg>
               </button>
-              <span className="whitespace-nowrap font-sans text-sm font-bold tracking-[0.14em] text-red">
+              <span className="hidden whitespace-nowrap font-sans text-sm font-bold tracking-[0.14em] text-red sm:inline">
                 DYNA CONSURV
               </span>
-              <div className="relative hidden w-[min(34vw,360px)] lg:block">
-                <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-paper-200/55" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m20 20-4-4" />
-                </svg>
-                <input
-                  ref={globalSearchRef}
-                  id="global_search_input"
-                  name="global_search_no_autofill"
-                  autoComplete="new-password"
-                  value={globalSearch}
-                  onFocus={() => setSearchOpen(true)}
-                  onChange={(event) => {
-                    setGlobalSearch(event.target.value);
-                    setSearchOpen(true);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      if (matchingHistory[0]) {
-                        void openHistory(matchingHistory[0].id);
-                      } else {
-                        setDirectorySearchSeed(globalSearch);
-                        setTab("directory");
-                      }
-                      setSearchOpen(false);
-                    }
-                  }}
-                  placeholder="Search anything..."
-                  aria-label="Global search (Ctrl + K)"
-                  className="h-9 w-full rounded-lg border border-ink-700 bg-ink-950/80 py-2 pl-9 pr-16 font-sans text-xs text-paper-50 outline-none transition focus:border-red/70 focus:ring-2 focus:ring-red/10"
-                />
-                <kbd className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rounded border border-ink-700 px-1.5 py-0.5 font-mono text-[9px] text-paper-200/50">
-                  Ctrl + K
-                </kbd>
-                {searchOpen && globalSearch.trim() && (
-                  <div className="absolute left-0 right-0 top-full z-50 mt-2 overflow-hidden rounded-xl border border-ink-700 bg-ink-900 p-1.5 shadow-2xl shadow-black/50">
-                    {matchingHistory.map((item) => (
-                      <button
-                        key={item.id}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => {
-                          setSearchOpen(false);
-                          setGlobalSearch("");
-                          void openHistory(item.id);
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition hover:bg-ink-800"
-                      >
-                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-teal" />
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-paper-50">{item.title}</span>
-                        <span className="font-mono text-[9px] text-paper-200/50">saved run</span>
-                      </button>
-                    ))}
-                    <button
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => {
-                        setDirectorySearchSeed(globalSearch);
-                        setTab("directory");
-                        setSearchOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-mono text-[11px] text-paper-200/80 transition hover:bg-ink-800 hover:text-paper-50"
-                    >
-                      <span className="text-red">↳</span>
-                      Search the Client / Contractor List
-                    </button>
-                    {matchingHistory.length === 0 && (
-                      <p className="px-3 py-2 font-mono text-[10px] text-paper-200/50">No saved runs match. Search the directory instead.</p>
-                    )}
-                  </div>
-                )}
-              </div>
+              <AssistantChat shortcutDisabled={searchOpen} />
             </div>
             <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+              <ThemeSwitcher preference={theme.preference} onSelect={theme.selectTheme} />
               {tab === "joblist" && !needsSetup && (
                 <button
                   type="button"
@@ -621,7 +756,7 @@ export default function App() {
                     <circle cx="12" cy="12" r="9" />
                     <path d="M12 7v5l3 2" />
                   </svg>
-                  HISTORY
+                  <span className="hidden sm:inline">HISTORY</span>
                 </button>
               )}
               <div ref={profileMenuRef} className="relative">
@@ -687,7 +822,7 @@ export default function App() {
                   <div className="space-y-1 pt-3">
                     <button
                       onClick={() => {
-                        setTab("settings");
+                        navigate("settings");
                         setProfileOpen(false);
                       }}
                       role="menuitem"
@@ -744,8 +879,9 @@ export default function App() {
 
         <div className="w-full px-4 py-4 sm:px-6 lg:px-8">
           {error && (
-            <div className="mb-5 rounded-xl border border-danger/30 bg-danger/5 p-4 font-mono text-xs text-danger">
-              {error}
+            <div role="alert" className="relative z-[70] mb-5 flex items-start justify-between gap-3 rounded-xl border border-danger/30 bg-danger/5 p-4 font-mono text-xs text-danger">
+              <span>{error}</span>
+              <button type="button" onClick={() => setError(null)} aria-label="Dismiss error" className="shrink-0 hover:underline">Dismiss</button>
             </div>
           )}
 
@@ -767,7 +903,7 @@ export default function App() {
                 .
               </p>
               <button
-                onClick={() => setTab("settings")}
+                onClick={() => navigate("settings")}
                 className="mt-5 rounded-lg bg-maroon px-5 py-2.5 font-mono text-sm font-semibold text-paper-50 transition hover:bg-maroon-light"
               >
                 GO TO SETTINGS
@@ -775,28 +911,56 @@ export default function App() {
             </section>
           )}
 
-          <section className={tab === "dashboard" ? "" : "hidden"}>
+          <section className={tab === "dashboard" ? "workspace-page" : "hidden"}>
             <Dashboard
               history={history}
               job={job}
               running={running}
               attendanceKey={user.username}
+              visible={tab === "dashboard"}
               onFiles={(incoming) => {
-                onFiles(incoming);
-                setTab("joblist");
+                if (onFiles(incoming)) setTab("joblist");
               }}
               onNewRun={startNew}
               onOpenDirectory={(query) => {
                 setDirectorySearchSeed(query ?? "");
-                setTab("directory");
+                navigate("directory");
               }}
               onError={reportError}
             />
           </section>
 
           {/* ── 01 · JobList: upload, run, results ──────────────────────── */}
-          <section className={tab === "joblist" && (!needsSetup || (showEmailDraft && done)) ? "" : "hidden"}>
+          <section className={tab === "joblist" && (!needsSetup || (showEmailDraft && done)) ? "workspace-page" : "hidden"}>
             <div className={showEmailDraft && done ? "hidden" : ""}>
+            {done && job && (
+              <div className="glass-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-ink-700 bg-ink-900/70 px-4 py-3">
+                <p className="font-mono text-xs text-paper-50">
+                  <span className="text-paper-200/85">Active ITB:</span> job {job.id} ({job.files.length} file{job.files.length === 1 ? "" : "s"} uploaded)
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedUploadJobId(job.id)}
+                    aria-controls="joblist-upload-region"
+                    className="rounded-lg bg-maroon px-3 py-2 font-mono text-xs font-semibold text-white transition hover:bg-maroon-light"
+                  >
+                    + New Upload / Re-upload
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedUploadJobId(uploadOpen ? null : job.id)}
+                    aria-controls="joblist-upload-region"
+                    aria-expanded={uploadOpen}
+                    className="rounded-lg border border-ink-700 px-3 py-2 font-mono text-xs text-paper-200/90 transition hover:border-red/50 hover:text-paper-50"
+                  >
+                    <span aria-hidden="true">{uploadOpen ? "▲" : "▼"}</span> {uploadOpen ? "Hide" : "Expand"} Drop Zone
+                  </button>
+                </div>
+              </div>
+            )}
+            <div id="joblist-upload-region" className={`collapsible-region upload-region ${uploadOpen ? "is-open" : ""}`} inert={!uploadOpen} aria-hidden={!uploadOpen}>
+            <div>
             <section className="pb-8 pt-6">
               <p className="font-mono text-xs uppercase tracking-[0.3em] text-rose/80">Section 01 / 02 — JobList</p>
               <h1 className="mt-3 font-mono text-3xl font-semibold leading-tight text-paper-50 sm:text-4xl">
@@ -821,7 +985,7 @@ export default function App() {
             />
 
             {files.length > 0 && (
-              <div className="mt-5 rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
+              <div className="glass-card mt-5 rounded-2xl border border-ink-700 bg-ink-900/70 p-5">
                 <div className="flex items-center justify-between">
                   <p className="font-mono text-xs uppercase tracking-wide text-paper-200/85">
                     {files.length} file{files.length === 1 ? "" : "s"} · {formatBytes(totalSize)}
@@ -886,23 +1050,47 @@ export default function App() {
                 </div>
               </div>
             )}
+            </div>
+            </div>
 
             {job && (
               <div className="mt-5 space-y-5">
-                <JobPanel job={job} />
-                {done && (
-                  <button
-                    onClick={() => setTab("emails")}
-                    className="rounded-lg border border-ink-700 px-3 py-2 font-mono text-xs text-paper-200/80 transition hover:border-red/50 hover:text-paper-50"
-                  >
-                    Open Quotation Emails
-                  </button>
-                )}
-                {done && (
-                  <AddFiles jobId={job.id} onProcessed={onFilesAdded} onError={reportError} />
-                )}
+                <JobPanel key={`panel-${job.id}`} job={job} onRetry={() => void retryInterrupted()} retrying={busy} />
+                <div className="flex flex-wrap items-start gap-2">
+                  {done && (
+                    <>
+                      <button
+                        onClick={() => navigate("emails")}
+                        className="rounded-lg border border-ink-700 px-3 py-2 font-mono text-xs text-paper-200/80 transition hover:border-red/50 hover:text-paper-50"
+                      >
+                        Open Quotation Emails
+                      </button>
+                      <VersionsAudit key={job.id} job={job} />
+                    </>
+                  )}
+                  {(done || addedFiles?.jobId === job.id) && (
+                    <AddFiles
+                      key={job.id}
+                      jobId={job.id}
+                      onProcessed={onFilesAdded}
+                      onError={reportError}
+                      addedCount={addedFiles?.jobId === job.id ? addedFiles.count : 0}
+                      disabled={!done}
+                    />
+                  )}
+                </div>
                 {done && <Results job={job} onUpdated={setJob} />}
-                {done && <VersionsAudit job={job} onNextStep={() => setShowEmailDraft(true)} />}
+                {done && (
+                  <div className="flex justify-end border-t border-ink-700/70 pt-4">
+                    <button
+                      type="button"
+                      onClick={() => setShowEmailDraft(true)}
+                      className="rounded-lg bg-maroon px-4 py-2.5 font-mono text-xs font-semibold text-paper-50 transition hover:bg-maroon-light"
+                    >
+                      Generate Email <span aria-hidden="true">→</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             <footer className="mt-10 border-t border-ink-700/70 pt-4 font-mono text-[10px] text-paper-200/50">
@@ -911,15 +1099,19 @@ export default function App() {
             </div>
             {showEmailDraft && done && job && (
               <EmailDraftPage
+                key={job.id}
                 job={job}
-                onBack={() => setShowEmailDraft(false)}
+                onBack={() => {
+                  if (confirmDraftLeave(jobDraftDirty)) setShowEmailDraft(false);
+                }}
                 onJobUpdated={setJob}
+                onDirtyChange={setJobDraftDirty}
               />
             )}
           </section>
 
           {/* ── Client / contractor directory workspace ─────────────────── */}
-          <section className={tab === "directory" ? "" : "hidden"}>
+          <section className={tab === "directory" ? "workspace-page" : "hidden"}>
             <ClientContractorWorkspace
               active={tab === "directory"}
               job={job}
@@ -934,19 +1126,20 @@ export default function App() {
             />
           </section>
 
-          <section className={tab === "vsmart" ? "" : "hidden"}>
+          <section className={tab === "vsmart" ? "workspace-page" : "hidden"}>
             {tab === "vsmart" && <VSmart onUseInComposer={useVSmartSpecInComposer} />}
           </section>
 
-          <section className={tab === "generate-email" ? "" : "hidden"}>
+          <section className={tab === "generate-email" ? "workspace-page" : "hidden"}>
             <GenerateEmailView
               vsmartHandoff={vsmartHandoff}
               onVSmartHandoffApplied={clearVSmartComposerHandoff}
+              onDirtyChange={setStandaloneDraftDirty}
             />
           </section>
 
           {/* ── 04 · quotation email (project) ──────────────────────────── */}
-          <section className={tab === "emails" && !needsSetup ? "" : "hidden"}>
+          <section className={tab === "emails" && !needsSetup ? "workspace-page" : "hidden"}>
             <section className="pb-8 pt-6">
               <p className="font-mono text-xs uppercase tracking-[0.3em] text-rose/80">Project — Quotation Email</p>
               <h1 className="mt-3 font-mono text-3xl font-semibold leading-tight text-paper-50 sm:text-4xl">
@@ -970,7 +1163,7 @@ export default function App() {
           </section>
 
             {/* ── 06 · settings (per-user AI provider/key/model, admin: users) ── */}
-          <section className={tab === "settings" ? "" : "hidden"}>
+          <section className={tab === "settings" ? "workspace-page" : "hidden"}>
             <section className="pb-8 pt-6">
               <p className="font-mono text-xs uppercase tracking-[0.3em] text-rose/80">Settings — AI</p>
               <h1 className="mt-3 font-mono text-3xl font-semibold leading-tight text-paper-50 sm:text-4xl">
@@ -988,7 +1181,7 @@ export default function App() {
               onSaved={() => {
                 getCurrentUser()
                   .then((u) => {
-                    if (u) setUser(u);
+                    if (u) acceptSession(u);
                   })
                   .catch(() => {
                     /* keep the old user; the wall re-checks on next load */

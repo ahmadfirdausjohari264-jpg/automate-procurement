@@ -5,7 +5,7 @@ import type { Job, LineItem, LineItemEdit } from "../types";
 /** Small stat card used in the results summary grid. */
 function Stat({ label, value, accent }: { label: string; value: number | string; accent?: boolean }) {
   return (
-    <div className="rounded-xl border border-ink-700 bg-ink-900/70 p-4">
+    <div className="glass-card rounded-xl border border-ink-700 bg-ink-900/70 p-4">
       <p className="font-mono text-[11px] uppercase tracking-wide text-paper-200/85">{label}</p>
       <p className={["mt-1 font-mono text-2xl font-semibold", accent ? "text-rose" : "text-paper-50"].join(" ")}>
         {value}
@@ -137,7 +137,7 @@ export default function Results({
       </div>
 
       {(meta.project_ref || meta.buyer || meta.delivery_location) && (
-        <div className="rounded-xl border border-ink-700 bg-ink-900/70 p-4 font-mono text-xs text-paper-200/95">
+        <div className="glass-card rounded-xl border border-ink-700 bg-ink-900/70 p-4 font-mono text-xs text-paper-200/95">
           {meta.project_ref && (
             <p>
               <span className="text-paper-200/85">PROJECT REF: </span>

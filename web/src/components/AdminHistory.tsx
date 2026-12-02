@@ -59,7 +59,7 @@ export default function AdminHistory({ onError }: Props) {
   const total = owners.reduce((sum, o) => sum + o.jobs.length, 0);
 
   return (
-    <div className="rounded-2xl border border-ink-800 bg-ink-900/40 p-5">
+    <div className="glass-card rounded-2xl border border-ink-800 bg-ink-900/40 p-5">
       <div className="flex items-baseline justify-between gap-4">
         <p className="font-mono text-xs uppercase tracking-[0.3em] text-rose/80">
           User activity

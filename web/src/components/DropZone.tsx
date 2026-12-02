@@ -91,9 +91,9 @@ export default function DropZone({ onFiles, onOpenHistory, disabled }: Props) {
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
       className={[
-        "relative rounded-2xl border border-dashed p-10 text-center transition-all duration-200",
+        "glass-card relative rounded-2xl border border-dashed p-10 text-center transition-all duration-200",
         dragging
-          ? "border-rose bg-maroon-800/40"
+          ? "is-dragging border-rose bg-maroon-800/40"
           : "border-ink-600 bg-ink-900/60 hover:border-ink-600/80",
         disabled ? "pointer-events-none opacity-50" : "cursor-pointer",
       ].join(" ")}
@@ -145,7 +145,7 @@ export default function DropZone({ onFiles, onOpenHistory, disabled }: Props) {
       <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
         <button
           type="button"
-          className="inline-flex h-10 items-center justify-center rounded-lg bg-red px-4 font-mono text-xs font-semibold text-white transition hover:bg-red/90"
+          className="inline-flex h-10 items-center justify-center rounded-lg bg-maroon px-4 font-mono text-xs font-semibold text-white transition"
           onClick={(e) => {
             e.stopPropagation();
             dirInput.current?.click();

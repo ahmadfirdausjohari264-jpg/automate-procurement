@@ -68,7 +68,7 @@ export default function RfqEmails({ emails }: { emails: RfqEmail[] }) {
       </div>
 
       {emails.map((email, i) => (
-        <div key={i} className="rounded-xl border border-ink-700 bg-ink-900/70 p-4">
+        <div key={i} className="glass-card rounded-xl border border-ink-700 bg-ink-900/70 p-4">
           <div className="flex items-center justify-between gap-4">
             <p className="min-w-0 font-mono text-xs text-paper-200/85">
               <span className="text-paper-200/80">SUBJECT: </span>

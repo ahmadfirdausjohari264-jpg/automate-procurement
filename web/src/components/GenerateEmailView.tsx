@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   downloadEmailAttachments,
+  emailAttachmentUrl,
   generateEmailDraft,
   listSuppliers,
   parseComposerDeliveryAddress,
@@ -101,13 +102,36 @@ const STANDARD_REQUIREMENTS = [
 ];
 const allowedExtensions = new Set([".pdf", ".xlsx", ".docx", ".rtf"]);
 const inputClass =
-  "w-full rounded-lg border border-ink-700 bg-ink-950/75 px-3 py-2.5 font-sans text-sm text-paper-50 placeholder:text-paper-200/35 outline-none transition focus:border-red/70 focus:ring-2 focus:ring-red/10";
-const labelClass = "mb-1.5 block font-mono text-[10px] uppercase tracking-[0.12em] text-paper-200/70";
+  "composer-input w-full rounded-lg border px-3 py-2.5 font-sans text-sm outline-none";
+const labelClass = "functional-label mb-1.5 block font-mono text-[10px] uppercase tracking-[0.12em] text-paper-200/70";
 const cardClass = "rounded-2xl border border-ink-700/80 bg-ink-900/70 p-5 shadow-[0_12px_36px_rgba(0,0,0,0.12)]";
 const secondaryButton =
   "inline-flex items-center justify-center rounded-lg border border-ink-700 px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-wide text-paper-200/85 transition hover:border-red/50 hover:bg-ink-800/80 hover:text-paper-50 disabled:cursor-not-allowed disabled:opacity-50";
 
 const makeId = () => crypto.randomUUID();
+
+function downloadBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function AttachmentIcon({ name, specification = false }: { name: string; specification?: boolean }) {
+  const extension = specification ? "DOCX" : name.split(".").pop()?.toUpperCase() || "FILE";
+  return (
+    <span aria-hidden="true" className="flex h-9 min-w-9 shrink-0 flex-col items-center justify-center rounded-md border border-ink-700 bg-ink-800 px-1 font-mono text-[8px] font-semibold leading-none text-paper-200">
+      <svg className="mb-0.5 h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M6 3h8l4 4v14H6z" /><path d="M14 3v5h4" />
+      </svg>
+      {extension}
+    </span>
+  );
+}
 
 function makeDefaultDraft(): ComposerDraft {
   const draft: ComposerDraft = {
@@ -320,7 +344,7 @@ function supplierEmails(value: string): string[] {
   )];
 }
 
-function supplierMatchesSpecifications(supplier: SavedSupplier, draft: ComposerDraft): boolean {
+function createSpecificationMatcher(draft: ComposerDraft): (supplier: SavedSupplier) => boolean {
   const specification = normalizeTagText([
     draft.title,
     draft.client,
@@ -335,39 +359,41 @@ function supplierMatchesSpecifications(supplier: SavedSupplier, draft: ComposerD
       item.accessories,
     ]),
   ].join(" "));
-  if (!specification) return false;
+  if (!specification) return () => false;
   const words = specificationWords(specification);
   const specificationForms = new Set(words.flatMap((word) => [...keywordForms(word)]));
   const containsPhrase = (phrase: string) =>
     ` ${specification} `.includes(` ${normalizeTagText(phrase)} `);
 
-  const rawTags: unknown = supplier.tags;
-  const tags = (Array.isArray(rawTags)
-    ? rawTags
-    : typeof rawTags === "string"
-      ? rawTags.split(/[;,\n]+/)
-      : [])
-    .filter((tag): tag is string => typeof tag === "string")
-    .map(normalizeTagText)
-    .filter(Boolean);
-  return tags.some((tag) => {
-    const asmeClass = tag.match(/^asme (\d+)$/);
-    if (asmeClass) {
-      return containsPhrase(`asme ${asmeClass[1]}`)
-        || containsPhrase(`class ${asmeClass[1]}`);
-    }
-    if (containsPhrase(tag)) return true;
-    const tagWords = specificationWords(tag);
-    return tagWords.some((tagWord) =>
-      [...keywordForms(tagWord)].some((form) =>
-        [...specificationForms].some((specificationWord) =>
-          specificationWord === form
-          || (form.length >= 3 && specificationWord.length >= 3
-            && (specificationWord.includes(form) || form.includes(specificationWord))),
+  return (supplier) => {
+    const rawTags: unknown = supplier.tags;
+    const tags = (Array.isArray(rawTags)
+      ? rawTags
+      : typeof rawTags === "string"
+        ? rawTags.split(/[;,\n]+/)
+        : [])
+      .filter((tag): tag is string => typeof tag === "string")
+      .map(normalizeTagText)
+      .filter(Boolean);
+    return tags.some((tag) => {
+      const asmeClass = tag.match(/^asme (\d+)$/);
+      if (asmeClass) {
+        return containsPhrase(`asme ${asmeClass[1]}`)
+          || containsPhrase(`class ${asmeClass[1]}`);
+      }
+      if (containsPhrase(tag)) return true;
+      const tagWords = specificationWords(tag);
+      return tagWords.some((tagWord) =>
+        [...keywordForms(tagWord)].some((form) =>
+          [...specificationForms].some((specificationWord) =>
+            specificationWord === form
+            || (form.length >= 3 && specificationWord.length >= 3
+              && (specificationWord.includes(form) || form.includes(specificationWord))),
+          ),
         ),
-      ),
-    );
-  });
+      );
+    });
+  };
 }
 
 function combineBccRecipients(manualBcc: string, autoMatched: MatchedSupplier[]): string {
@@ -466,12 +492,14 @@ export default function GenerateEmailView({
   onBack,
   vsmartHandoff,
   onVSmartHandoffApplied,
+  onDirtyChange,
 }: {
   job?: Job;
   onJobUpdated?: (job: Job) => void;
   onBack?: () => void;
   vsmartHandoff?: VSmartComposerHandoff | null;
   onVSmartHandoffApplied?: (id: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [draft, setDraft] = useState<ComposerDraft>(makeDefaultDraft);
   const [customTemplate, setCustomTemplate] = useState(DEFAULT_CUSTOM_TEMPLATE);
@@ -495,12 +523,33 @@ export default function GenerateEmailView({
   const [savedAt, setSavedAt] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [loading, setLoading] = useState(Boolean(job));
+  const [loading, setLoading] = useState(true);
+  const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [bodyEdited, setBodyEdited] = useState(false);
   const [subjectEdited, setSubjectEdited] = useState(false);
+  const [checklistOpen, setChecklistOpen] = useState(true);
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
+  const [dropzoneOpen, setDropzoneOpen] = useState(true);
+  const checklistId = useId();
+  const attachmentsId = useId();
+  const dropzoneId = useId();
+  const attachmentInputId = useId();
   const customTemplateRef = useRef<HTMLTextAreaElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const attachmentsRef = useRef<HTMLElement>(null);
+  const restoreAttachmentsRef = useRef<HTMLButtonElement>(null);
+  const focusAttachmentRestore = useRef(false);
+  const restoreAttachmentsFocus = useRef(false);
+  const newLineItemRef = useRef<HTMLInputElement>(null);
+  const focusNewLineItem = useRef(false);
   const appliedVSmartHandoffId = useRef<string | null>(null);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     if (!vsmartHandoff || appliedVSmartHandoffId.current === vsmartHandoff.id) return;
@@ -619,7 +668,6 @@ export default function GenerateEmailView({
       };
     }
 
-    setLoading(false);
     try {
       const preferredAddress =
         localStorage.getItem(DEFAULT_ADDRESS_KEY)?.trim() || DEFAULT_DELIVERY_ADDRESS;
@@ -681,6 +729,8 @@ export default function GenerateEmailView({
       setError(cause instanceof Error
         ? `Could not restore the browser draft: ${cause.message}`
         : "Could not restore the browser draft.");
+    } finally {
+      setLoading(false);
     }
   }, [job?.id]);
 
@@ -697,21 +747,66 @@ export default function GenerateEmailView({
     }
   }, [job?.id]);
 
+  const snapshot = JSON.stringify({
+    draft, customTemplate, excludedSupplierIds, itbParsedData,
+  });
+  const dirty = savedSnapshot !== null && (
+    snapshot !== savedSnapshot || Boolean(bccInput.trim()) || !autoBccEnabled
+    || (!job && attachments.length > 0)
+  );
+  useEffect(() => {
+    if (!loading && savedSnapshot === null) setSavedSnapshot(snapshot);
+  }, [loading, savedSnapshot, snapshot]);
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+
   const selectedAttachments = useMemo(
     () => attachments.filter((item) => item.selected),
     [attachments],
   );
   const jobAttachments = jobEmailDraft?.available_attachments ?? [];
-  const tagMatchedSuppliers = useMemo(
-    () => directorySuppliers
-      .filter((supplier) => supplier.email && supplierMatchesSpecifications(supplier, draft))
+  const checkedRequirements = draft.requirements.filter((item) => item.checked).length;
+  useEffect(() => {
+    if (focusNewLineItem.current && newLineItemRef.current) {
+      focusNewLineItem.current = false;
+      newLineItemRef.current.focus();
+    }
+  }, [draft.lineItems]);
+  useEffect(() => {
+    if (!attachmentsOpen && focusAttachmentRestore.current) {
+      focusAttachmentRestore.current = false;
+      restoreAttachmentsRef.current?.focus();
+    } else if (restoreAttachmentsFocus.current) {
+      restoreAttachmentsFocus.current = false;
+      attachmentsRef.current?.focus();
+    }
+  }, [attachmentsOpen]);
+
+  const selectedJobAttachments = jobAttachments.filter((item) => draft.selectedAttachments.includes(item.id));
+  const attachmentCount = job ? selectedJobAttachments.length : selectedAttachments.length;
+  const specificationCount = selectedJobAttachments.filter((item) => item.kind === "specification").length;
+  const sourceCount = selectedJobAttachments.filter((item) => item.kind === "source").length;
+  const uploadedCount = job
+    ? selectedJobAttachments.filter((item) => item.kind === "uploaded").length
+    : selectedAttachments.length;
+  const attachmentBreakdown = [
+    specificationCount ? `${specificationCount} Spec` : "",
+    sourceCount ? `${sourceCount} Source` : "",
+    uploadedCount ? `${uploadedCount} Uploaded` : "",
+  ].filter(Boolean).join(", ");
+  const attachmentSummary = `${attachmentCount} File${attachmentCount === 1 ? "" : "s"} Selected${attachmentBreakdown ? ` (${attachmentBreakdown})` : ""}`;
+  const tagMatchedSuppliers = useMemo(() => {
+    const matchesSpecification = createSpecificationMatcher(draft);
+    return directorySuppliers
+      .filter((supplier) => supplier.email && matchesSpecification(supplier))
       .map((supplier): MatchedSupplier => ({
         supplier,
         emails: supplierEmails(supplier.email),
       }))
-      .filter((match) => match.emails.length > 0),
-    [directorySuppliers, draft],
-  );
+      .filter((match) => match.emails.length > 0);
+  }, [directorySuppliers, draft.title, draft.client, draft.lineItems]);
   const autoMatchedSuppliers = useMemo(
     () => tagMatchedSuppliers.filter((match) => !excludedSupplierIds.includes(match.supplier.id)),
     [tagMatchedSuppliers, excludedSupplierIds],
@@ -785,7 +880,7 @@ export default function GenerateEmailView({
     <span
       key={supplier.id}
       title={emails.join("; ")}
-      className="flex max-w-full items-center gap-1.5 rounded-md border border-[#9E0000]/60 bg-[#4D0000]/50 px-2.5 py-1 font-mono text-xs text-white"
+      className="recipient-pill flex max-w-full items-center gap-1.5 rounded-md border border-red/30 bg-maroon-800 px-2.5 py-1 font-mono text-xs text-paper-50"
     >
       <span className="max-w-56 truncate">{supplier.company_name || emails[0]}</span>
       <button
@@ -795,7 +890,7 @@ export default function GenerateEmailView({
         onClick={() => setExcludedSupplierIds((current) => (
           current.includes(supplier.id) ? current : [...current, supplier.id]
         ))}
-        className="shrink-0 text-white/70 transition hover:text-white"
+        className="shrink-0 text-paper-200 transition hover:text-paper-50"
       >
         ×
       </button>
@@ -904,6 +999,7 @@ export default function GenerateEmailView({
       setError("");
       try {
         const updated = await uploadEmailAttachments(job.id, accepted);
+        if (!mountedRef.current) return;
         const savedDraft = updated.email_draft;
         if (!savedDraft) throw new Error("The server did not return the updated email draft.");
         const previousIds = new Set(jobEmailDraft?.available_attachments.map((item) => item.id) ?? []);
@@ -918,9 +1014,9 @@ export default function GenerateEmailView({
         }));
         setNotice(`${accepted.length} attachment(s) added to this JobList draft.`);
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        if (mountedRef.current) setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
-        setSaving(false);
+        if (mountedRef.current) setSaving(false);
       }
     } else if (accepted.length) {
       setAttachments((current) => [
@@ -930,12 +1026,15 @@ export default function GenerateEmailView({
       setError("");
       setNotice(`${accepted.length} attachment(s) added for this session.`);
     }
+    if (!mountedRef.current) return;
     if (accepted.length) {
       try {
         setNotice("Extracting delivery address from the tender document…");
         const address = await parseComposerDeliveryAddress(accepted);
+        if (!mountedRef.current) return;
         applyParsedDeliveryAddress(address);
       } catch (cause) {
+        if (!mountedRef.current) return;
         setError(cause instanceof Error
           ? `Could not parse a delivery address from the tender: ${cause.message}`
           : "Could not parse a delivery address from the tender.");
@@ -967,6 +1066,7 @@ export default function GenerateEmailView({
   };
 
   const saveDraft = async () => {
+    const snapshotToSave = snapshot;
     setSaving(true);
     setError("");
     try {
@@ -1002,10 +1102,12 @@ export default function GenerateEmailView({
             : "",
         };
         const updated = await saveEmailDraft(job.id, values);
+        if (!mountedRef.current) return;
         if (!updated.email_draft) throw new Error("The server did not return the saved email draft.");
         onJobUpdated?.(updated);
         setJobEmailDraft(updated.email_draft);
         setSavedAt(updated.email_draft.updated_at);
+        setSavedSnapshot(snapshotToSave);
         setNotice("Draft saved to this JobList run.");
         return;
       }
@@ -1021,12 +1123,14 @@ export default function GenerateEmailView({
           : "",
         hasFileAddress: itbParsedData.hasFileAddress,
       }));
+      localStorage.setItem(CUSTOM_TEMPLATE_KEY, customTemplate);
+      setSavedSnapshot(snapshotToSave);
       setSavedAt(timestamp);
       setNotice("Draft saved in this browser. Re-select local files after a page reload.");
     } catch (cause) {
-      setError(cause instanceof Error ? `Could not save this browser draft: ${cause.message}` : "Could not save this browser draft.");
+      if (mountedRef.current) setError(cause instanceof Error ? `Could not save this draft: ${cause.message}` : "Could not save this draft.");
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -1049,14 +1153,7 @@ export default function GenerateEmailView({
   const downloadDraft = () => {
     const text = emailText();
     const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `rfq-email-${draft.reference.trim() || "draft"}.txt`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, `rfq-email-${draft.reference.trim() || "draft"}.txt`);
   };
 
   const openInEmail = () => {
@@ -1120,7 +1217,8 @@ export default function GenerateEmailView({
   }
 
   return (
-    <div className="space-y-6 pb-10 pt-6">
+    <div className="email-composer">
+      <div className="space-y-6">
       <header className="flex flex-wrap items-start justify-between gap-4 pb-1">
         <div>
         <p className="font-mono text-xs uppercase tracking-[0.3em] text-rose/85">
@@ -1144,8 +1242,9 @@ export default function GenerateEmailView({
       {error && <p role="alert" className="rounded-lg border border-danger/40 bg-danger/5 p-3 font-mono text-xs text-danger">{error}</p>}
       {notice && <p role="status" className="rounded-lg border border-teal/30 bg-teal/5 px-3 py-2 font-mono text-xs text-teal">{notice}</p>}
 
-      <div className="grid items-start gap-5 xl:grid-cols-2">
-        <section className={cardClass}>
+      <div className="grid gap-5 lg:grid-cols-2">
+        <div className="min-w-0 space-y-5">
+        <section className={`${cardClass} functional-card functional-red`}>
           <CardHeading number="A" title="Tender & client details" />
           <div className="mt-5 grid gap-4 sm:grid-cols-2">
             <label><span className={labelClass}>Tender / RFQ reference</span><input className={inputClass} value={draft.reference} onChange={(event) => updateDraft("reference", event.target.value)} placeholder="6000000425" /></label>
@@ -1155,7 +1254,7 @@ export default function GenerateEmailView({
             <label><span className={labelClass}>Delivery date</span><input type="date" className={inputClass} value={draft.deliveryDate} onChange={(event) => updateDraft("deliveryDate", event.target.value)} /></label>
             <div className="sm:col-span-2">
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-paper-200/70">Delivery address</span>
+                <span className="functional-label font-mono text-[10px] uppercase tracking-[0.12em] text-paper-200/70">Delivery address</span>
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-3 gap-y-1">
                   <button type="button" className="font-mono text-[9px] uppercase tracking-wide text-emerald-400 transition hover:text-emerald-300" onClick={deliverToDyna}>
                     Deliver to Dyna
@@ -1172,57 +1271,40 @@ export default function GenerateEmailView({
             </div>
           </div>
         </section>
-
-        <section className={cardClass}>
-          <div className="flex items-start justify-between gap-3">
-            <CardHeading number="B" title="Line items & specifications" />
-            <button type="button" className={secondaryButton} onClick={() => updateDraft("lineItems", [...draft.lineItems, createLineItem()])}>+ Add line item</button>
-          </div>
-          <div className="mt-5 space-y-3">
-            {draft.lineItems.length === 0 && <p className="rounded-lg border border-dashed border-ink-700 p-4 font-mono text-[10px] text-paper-200/55">No line items yet. Add one to start the RFQ item list.</p>}
-            {draft.lineItems.map((item, index) => (
-              <div key={item.id} className="rounded-xl border border-ink-700/80 bg-ink-950/35 p-3">
-                <div className="mb-3 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-wider text-rose/80">Item {String(index + 1).padStart(2, "0")}</span>
-                  <button type="button" className="font-mono text-[9px] uppercase text-paper-200/50 transition hover:text-danger" onClick={() => updateDraft("lineItems", draft.lineItems.filter((row) => row.id !== item.id))}>Remove</button>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label><span className={labelClass}>Item no.</span><input className={inputClass} value={item.itemNo} onChange={(event) => updateLineItem(item.id, "itemNo", event.target.value)} placeholder="01" /></label>
-                  <label><span className={labelClass}>Reference code</span><input className={inputClass} value={item.reference} onChange={(event) => updateLineItem(item.id, "reference", event.target.value)} placeholder="Valve tag / material code" /></label>
-                  <label><span className={labelClass}>Manufacturer</span><input className={inputClass} value={item.manufacturer} onChange={(event) => updateLineItem(item.id, "manufacturer", event.target.value)} placeholder="Manufacturer / brand" /></label>
-                  <label><span className={labelClass}>Model / part number</span><input className={inputClass} value={item.model} onChange={(event) => updateLineItem(item.id, "model", event.target.value)} placeholder="Model or part number" /></label>
-                  <label className="sm:col-span-2"><span className={labelClass}>Description / tag</span><input className={inputClass} value={item.description} onChange={(event) => updateLineItem(item.id, "description", event.target.value)} placeholder="Gate valve, 8 in, Class 300..." /></label>
-                  <label><span className={labelClass}>Connection type</span><input className={inputClass} value={item.connectionType} onChange={(event) => updateLineItem(item.id, "connectionType", event.target.value)} placeholder="Flanged, BW, threaded..." /></label>
-                  <label><span className={labelClass}>Operating pressure rating</span><input className={inputClass} value={item.pressureRating} onChange={(event) => updateLineItem(item.id, "pressureRating", event.target.value)} placeholder="e.g. Class 300 / 50 bar" /></label>
-                  <label><span className={labelClass}>Temperature rating</span><input className={inputClass} value={item.temperatureRating} onChange={(event) => updateLineItem(item.id, "temperatureRating", event.target.value)} placeholder="e.g. -20 to 180 °C" /></label>
-                  <label><span className={labelClass}>Accessories</span><input className={inputClass} value={item.accessories} onChange={(event) => updateLineItem(item.id, "accessories", event.target.value)} placeholder="Actuator, limit switches..." /></label>
-                  <label><span className={labelClass}>Quantity</span><input className={inputClass} inputMode="decimal" value={item.quantity} onChange={(event) => updateLineItem(item.id, "quantity", event.target.value)} placeholder="1" /></label>
-                  <label><span className={labelClass}>Unit</span><input className={inputClass} value={item.unit} onChange={(event) => updateLineItem(item.id, "unit", event.target.value)} placeholder="EA" /></label>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section className={cardClass}>
-          <div className="flex items-start justify-between gap-3">
+        <section className={`${cardClass} functional-card functional-purple composer-utility-card`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <CardHeading number="C" title="Technical requirements checklist" />
-            <button
-              type="button"
-              className={secondaryButton}
-              onClick={() => updateDraft("requirements", [...draft.requirements, { id: makeId(), text: "", checked: true }])}
-            >
-              + Add requirement
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {!checklistOpen && (
+                <span className="rounded-full border border-ink-700 px-2.5 py-1 font-mono text-[10px] text-paper-200">
+                  {checkedRequirements} / {draft.requirements.length} Requirements Checked
+                </span>
+              )}
+              <button
+                type="button"
+                className={secondaryButton}
+                onClick={() => {
+                  updateDraft("requirements", [...draft.requirements, { id: makeId(), text: "", checked: true }]);
+                  setChecklistOpen(true);
+                }}
+              >
+                + Add requirement
+              </button>
+              <button type="button" className={secondaryButton} aria-expanded={checklistOpen} aria-controls={checklistId} onClick={() => setChecklistOpen((open) => !open)}>
+                <span aria-hidden="true">{checklistOpen ? "▲" : "▼"}</span>&nbsp; {checklistOpen ? "Collapse" : "Expand"} Checklist
+              </button>
+            </div>
           </div>
-          <div className="mt-5 space-y-2.5">
+          <div id={checklistId} className={`collapsible-region ${checklistOpen ? "is-open" : ""}`} inert={!checklistOpen} aria-hidden={!checklistOpen}>
+          <div>
+          <div className="composer-scroll checklist-scroll mt-5 space-y-2.5" role="region" aria-label="Requirements list" tabIndex={0}>
             {draft.requirements.map((requirement) => (
-              <div key={requirement.id} className="flex items-start gap-3 rounded-lg border border-ink-700/70 bg-ink-950/35 p-3">
+              <div key={requirement.id} className="checklist-row flex items-start gap-3 rounded-lg border border-ink-700/70 bg-ink-950/35 p-3 transition-colors">
                 <input
                   type="checkbox"
                   checked={requirement.checked}
                   onChange={(event) => updateRequirement(requirement.id, { checked: event.target.checked })}
-                  className="mt-2 h-4 w-4 shrink-0 accent-[var(--color-rose)]"
+                  className="mt-2 h-4 w-4 shrink-0 transition"
                   aria-label="Include requirement in email"
                 />
                 <input
@@ -1235,18 +1317,86 @@ export default function GenerateEmailView({
               </div>
             ))}
           </div>
+          </div>
+          </div>
         </section>
+        </div>
+        <section className={`${cardClass} functional-card functional-blue min-w-0 self-start`}>
+          <div className="flex items-start justify-between gap-3">
+            <CardHeading number="B" title="Line items & specifications" />
+            <button type="button" className={secondaryButton} onClick={() => {
+              focusNewLineItem.current = true;
+              updateDraft("lineItems", [...draft.lineItems, createLineItem()]);
+            }}>+ Add line item</button>
+          </div>
+          <div className="line-items-list mt-5 space-y-3" role="region" aria-label="Line items list" tabIndex={0}>
+            {draft.lineItems.length === 0 && <p className="rounded-lg border border-dashed border-ink-700 p-4 font-mono text-[10px] text-paper-200/55">No line items yet. Add one to start the RFQ item list.</p>}
+            {draft.lineItems.map((item, index) => (
+              <div key={item.id} className="rounded-xl border border-ink-700/80 bg-ink-950/35 p-3">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="functional-accent font-mono text-[10px] uppercase tracking-wider text-rose/80">Item {String(index + 1).padStart(2, "0")}</span>
+                  <button type="button" className="font-mono text-[9px] uppercase text-paper-200/50 transition hover:text-danger" onClick={() => updateDraft("lineItems", draft.lineItems.filter((row) => row.id !== item.id))}>Remove</button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label><span className={labelClass}>Item no.</span><input ref={index === draft.lineItems.length - 1 ? newLineItemRef : undefined} className={inputClass} value={item.itemNo} onChange={(event) => updateLineItem(item.id, "itemNo", event.target.value)} placeholder="01" /></label>
+                  <label><span className={labelClass}>Reference code</span><input className={inputClass} value={item.reference} onChange={(event) => updateLineItem(item.id, "reference", event.target.value)} placeholder="Valve tag / material code" /></label>
+                  <label><span className={labelClass}>Manufacturer</span><input className={inputClass} value={item.manufacturer} onChange={(event) => updateLineItem(item.id, "manufacturer", event.target.value)} placeholder="Manufacturer / brand" /></label>
+                  <label><span className={labelClass}>Model / part number</span><input className={inputClass} value={item.model} onChange={(event) => updateLineItem(item.id, "model", event.target.value)} placeholder="Model or part number" /></label>
+                  <label className="sm:col-span-2">
+                    <span className={labelClass}>Description / tag</span>
+                    <span className="composer-autosize" data-value={`${item.description} `}>
+                      <textarea rows={1} className={inputClass} value={item.description} onChange={(event) => updateLineItem(item.id, "description", event.target.value)} placeholder="Gate valve, 8 in, Class 300..." />
+                    </span>
+                  </label>
+                  <label><span className={labelClass}>Connection type</span><input className={inputClass} value={item.connectionType} onChange={(event) => updateLineItem(item.id, "connectionType", event.target.value)} placeholder="Flanged, BW, threaded..." /></label>
+                  <label><span className={labelClass}>Operating pressure rating</span><input className={inputClass} value={item.pressureRating} onChange={(event) => updateLineItem(item.id, "pressureRating", event.target.value)} placeholder="e.g. Class 300 / 50 bar" /></label>
+                  <label><span className={labelClass}>Temperature rating</span><input className={inputClass} value={item.temperatureRating} onChange={(event) => updateLineItem(item.id, "temperatureRating", event.target.value)} placeholder="e.g. -20 to 180 °C" /></label>
+                  <label><span className={labelClass}>Accessories</span><input className={inputClass} value={item.accessories} onChange={(event) => updateLineItem(item.id, "accessories", event.target.value)} placeholder="Actuator, limit switches..." /></label>
+                  <label><span className={labelClass}>Quantity</span><input className={inputClass} inputMode="decimal" value={item.quantity} onChange={(event) => updateLineItem(item.id, "quantity", event.target.value)} placeholder="1" /></label>
+                  <label><span className={labelClass}>Unit</span><input className={inputClass} value={item.unit} onChange={(event) => updateLineItem(item.id, "unit", event.target.value)} placeholder="EA" /></label>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
 
-        <section className={cardClass}>
-          <CardHeading number="D" title="Attachments package manager" />
+      </div>
+        <div id={attachmentsId} className={`composer-attachments collapsible-region ${attachmentsOpen ? "is-open" : ""}`} inert={!attachmentsOpen} aria-hidden={!attachmentsOpen}>
+        <div>
+        <section ref={attachmentsRef} tabIndex={-1} className={`${cardClass} functional-card functional-amber`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <CardHeading number="D" title="Attachments package manager" />
+            <div className="flex flex-wrap items-center gap-2">
+              {!dropzoneOpen && <span className="rounded-full border border-ink-700 px-2.5 py-1 font-mono text-[10px] text-paper-200">{attachmentSummary}</span>}
+              <button type="button" className={secondaryButton} aria-expanded={dropzoneOpen} aria-controls={dropzoneId} onClick={() => setDropzoneOpen((open) => !open)}>
+                <span aria-hidden="true">{dropzoneOpen ? "▲" : "▼"}</span>&nbsp; {dropzoneOpen ? "Hide Attachments Dropzone" : "Show Attachments"}
+              </button>
+              <button
+                type="button"
+                className={secondaryButton}
+                aria-expanded={attachmentsOpen}
+                aria-controls={attachmentsId}
+                onClick={() => {
+                  focusAttachmentRestore.current = true;
+                  setAttachmentsOpen(false);
+                }}
+              >
+                Collapse Attachments Card
+              </button>
+            </div>
+          </div>
           <p className="mt-2 font-sans text-xs leading-relaxed text-paper-200/65">
             {job
               ? "Select generated/source documents or add files to this JobList draft. Outlook cannot attach files through a mailto link; download the ZIP and add it manually."
               : "Files remain in this browser session until you package them. Outlook cannot attach files through a mailto link; download the ZIP and add it manually."}
           </p>
+          <div id={dropzoneId} className={`collapsible-region ${dropzoneOpen ? "is-open" : ""}`} inert={!dropzoneOpen} aria-hidden={!dropzoneOpen}>
+          <div>
           <label
-            className={`mt-4 flex min-h-36 cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-5 py-6 text-center transition ${
-              dragging ? "border-red bg-red/10" : "border-ink-600 bg-ink-950/30 hover:border-red/50 hover:bg-ink-950/55"
+            htmlFor={attachmentInputId}
+            className={`functional-dropzone attachment-dropzone mt-4 flex min-h-36 cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-5 py-6 text-center transition ${
+              dragging ? "is-dragging border-red bg-red/10" : "border-ink-600 bg-ink-950/30 hover:border-red/50 hover:bg-ink-950/55"
             }`}
             onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
             onDragLeave={() => setDragging(false)}
@@ -1269,19 +1419,28 @@ export default function GenerateEmailView({
             </span>
             <span className="font-mono text-xs text-paper-50">Drop files here or click to browse</span>
             <span className="mt-1 font-mono text-[9px] text-paper-200/50">PDF · XLSX · DOCX · RTF</span>
+          </label>
+          </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
             <input
+              id={attachmentInputId}
+              ref={attachmentInputRef}
               type="file"
               multiple
               accept=".pdf,.xlsx,.docx,.rtf"
               className="sr-only"
+              aria-hidden="true"
+              tabIndex={-1}
               onChange={(event) => {
                 void addFiles(Array.from(event.target.files ?? []));
                 event.target.value = "";
               }}
               disabled={saving}
             />
-          </label>
-          <div className="mt-3 flex items-center gap-3">
+            <button type="button" className={secondaryButton} onClick={() => attachmentInputRef.current?.click()} disabled={saving}>
+              + Add File
+            </button>
             <input
               ref={folderInputRef}
               type="file"
@@ -1310,8 +1469,8 @@ export default function GenerateEmailView({
             </span>
           </div>
           <div className="mt-4 space-y-2">
-            {jobAttachments.map((attachment) => (
-              <label key={attachment.id} className="flex items-center gap-3 rounded-lg border border-ink-700/80 bg-ink-950/40 px-3 py-2.5">
+            {job && jobAttachments.map((attachment) => (
+              <div key={attachment.id} className="attachment-row flex items-center gap-3 rounded-lg border border-ink-700/80 bg-ink-950/40 px-3 py-2.5">
                 <input
                   type="checkbox"
                   checked={draft.selectedAttachments.includes(attachment.id)}
@@ -1322,13 +1481,16 @@ export default function GenerateEmailView({
                       : draft.selectedAttachments.filter((id) => id !== attachment.id),
                   )}
                   className="h-4 w-4 accent-[var(--color-teal)]"
+                  aria-label={`Select ${attachment.name} for the ZIP`}
                 />
+                <AttachmentIcon name={attachment.name} specification={attachment.kind === "specification"} />
                 <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-paper-200/85">{attachment.name}</span>
-                <span className="font-mono text-[9px] uppercase text-paper-200/45">{attachment.kind}</span>
-              </label>
+                <span className="rounded-full border border-ink-700 px-2 py-1 font-mono text-[9px] uppercase text-paper-200">{attachment.kind}</span>
+                <a href={emailAttachmentUrl(job.id, attachment.id)} download className="font-mono text-[10px] text-paper-200 transition hover:text-red" aria-label={`Download ${attachment.name}`}>Download</a>
+              </div>
             ))}
             {!job && attachments.map((attachment) => (
-              <div key={attachment.id} className="flex items-center gap-3 rounded-lg border border-ink-700/80 bg-ink-950/40 px-3 py-2.5">
+              <div key={attachment.id} className="attachment-row flex items-center gap-3 rounded-lg border border-ink-700/80 bg-ink-950/40 px-3 py-2.5">
                 <input
                   type="checkbox"
                   checked={attachment.selected}
@@ -1336,8 +1498,10 @@ export default function GenerateEmailView({
                   className="h-4 w-4 accent-[var(--color-teal)]"
                   aria-label={`Select ${attachment.file.name} for the ZIP`}
                 />
+                <AttachmentIcon name={attachment.file.name} />
                 <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-paper-200/85">{attachment.file.name}</span>
                 <span className="shrink-0 font-mono text-[9px] text-paper-200/45">{(attachment.file.size / 1024).toFixed(0)} KB</span>
+                <button type="button" onClick={() => downloadBlob(attachment.file, attachment.file.name)} className="font-mono text-[10px] text-paper-200 transition hover:text-red" aria-label={`Download ${attachment.file.name}`}>Download</button>
                 <button type="button" onClick={() => setAttachments((current) => current.filter((item) => item.id !== attachment.id))} className="font-mono text-xs text-paper-200/45 hover:text-danger" aria-label={`Remove ${attachment.file.name}`}>×</button>
               </div>
             ))}
@@ -1348,48 +1512,21 @@ export default function GenerateEmailView({
             {packaging ? "PACKAGING…" : "Download Selected Attachments (.zip)"}
           </button>
         </section>
-
-      </div>
-
-      <div className="space-y-4">
-        <div className={cardClass}>
-          <label className="block max-w-lg">
-            <span className={labelClass}>Select Format Preset</span>
-            <select className={inputClass} value={draft.format} onChange={(event) => selectFormat(event.target.value as TemplateFormat)}>
-              <option value="formal">Formal RFQ (Sales Team - Default)</option>
-              <option value="custom">Custom Template (User Editable)</option>
-            </select>
-          </label>
-          {draft.format === "custom" && (
-            <div className="mt-5 border-t border-ink-700/80 pt-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-mono text-xs font-semibold uppercase tracking-wide text-paper-50">Custom template source</h2>
-                  <p className="mt-1 font-sans text-xs text-paper-200/60">Edit the saved layout. Supported tags are replaced in the live preview.</p>
-                </div>
-                <button type="button" className={secondaryButton} onClick={saveCustomFormat}>Save Custom Format</button>
-              </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {["{ITEM_NAME}", "{MANUFACTURER}", "{MODEL}", "{QTY}", "{DELIVERY_ADDRESS}"].map((tag) => (
-                  <button key={tag} type="button" className="rounded-md border border-ink-700 bg-ink-950/60 px-2 py-1.5 font-mono text-[9px] text-teal transition hover:border-teal/50" onClick={() => insertCustomTag(tag)}>
-                    + {tag}
-                  </button>
-                ))}
-              </div>
-              <textarea
-                ref={customTemplateRef}
-                className={`${inputClass} mt-3 min-h-48 resize-y font-mono text-xs leading-relaxed`}
-                value={customTemplate}
-                onChange={(event) => updateCustomTemplate(event.target.value)}
-                aria-label="Custom email template"
-              />
-            </div>
-          )}
         </div>
-
-        <section className={cardClass}>
-          <CardHeading number="OUTPUT" title="Live Draft Preview" />
-          <div className="mt-5 flex min-w-0 items-center justify-between gap-4 rounded-xl border border-ink-700/80 bg-ink-950/40 px-4 py-2">
+        </div>
+      <div className="composer-output">
+        <section className={`${cardClass} functional-card functional-green composer-preview`}>
+          <div className="composer-preview-heading">
+            <CardHeading number="OUTPUT" title="Live Draft Preview" />
+            <label className="composer-preset">
+              <span className={labelClass}>Select Format Preset</span>
+              <select className={inputClass} value={draft.format} onChange={(event) => selectFormat(event.target.value as TemplateFormat)}>
+                <option value="formal">Formal RFQ (Sales Team - Default)</option>
+                <option value="custom">Custom Template (User Editable)</option>
+              </select>
+            </label>
+          </div>
+          <div className="composer-match mt-5 flex min-w-0 items-center justify-between gap-4 rounded-xl border border-ink-700/80 bg-ink-950/40 px-4 py-2">
             <div className="flex min-w-0 flex-1 items-center gap-3">
               <button
                 type="button"
@@ -1399,7 +1536,7 @@ export default function GenerateEmailView({
                 onClick={toggleAutoBcc}
                 className={`relative h-6 w-11 shrink-0 rounded-full transition-colors duration-200 ease-in-out ${autoBccEnabled ? "bg-[#9E0000]" : "bg-ink-600"}`}
               >
-                <span className={`absolute top-1 h-4 w-4 rounded-full bg-white transition-transform duration-200 ease-in-out ${autoBccEnabled ? "translate-x-6" : "translate-x-1"}`} />
+                <span className={`absolute left-0 top-1 h-4 w-4 rounded-full bg-white transition-transform duration-200 ease-in-out ${autoBccEnabled ? "translate-x-6" : "translate-x-1"}`} />
               </button>
               <span className="min-w-0 truncate font-mono text-[10px] font-semibold uppercase tracking-wide text-paper-50">
                 Auto-add relevant companies by tags
@@ -1413,12 +1550,12 @@ export default function GenerateEmailView({
               </span>
             )}
           </div>
-          <div className="mt-5 grid gap-4 sm:grid-cols-2">
+          <div className="composer-recipients mt-5 grid shrink-0 gap-4 sm:grid-cols-2">
             <label><span className={labelClass}>To / recipient email</span><input type="email" className={inputClass} value={draft.to} onChange={(event) => updateDraft("to", event.target.value)} placeholder="supplier@example.com" /></label>
             <label><span className={labelClass}>CC</span><input className={inputClass} value={draft.cc} onChange={(event) => updateDraft("cc", event.target.value)} placeholder="Optional" /></label>
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-3">
-                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-paper-200/70">BCC</span>
+                <span className="functional-label font-mono text-[10px] uppercase tracking-[0.12em] text-paper-200/70">BCC</span>
                 <button
                   type="button"
                   onClick={clearAllBccRecipients}
@@ -1432,7 +1569,7 @@ export default function GenerateEmailView({
                 role="group"
                 aria-label="BCC recipients"
                 aria-describedby="bcc-mode-help"
-                className="flex min-h-[44px] flex-wrap items-center gap-1.5 rounded-lg border border-[#4A4A4A]/40 bg-[#19191C] p-2"
+                className="composer-input composer-bcc functional-control flex min-h-[44px] flex-wrap items-center gap-1.5 overflow-y-auto rounded-lg border p-2"
               >
                 {autoBccEnabled && autoMatchedSuppliers.slice(0, 3).map((match) => (
                   renderAutoMatchedSupplier(match)
@@ -1458,7 +1595,7 @@ export default function GenerateEmailView({
                     type="button"
                     aria-expanded={bccExpanded}
                     onClick={() => setBccExpanded((expanded) => !expanded)}
-                    className="rounded-md px-2 py-1 font-mono text-[10px] text-paper-200/75 transition hover:bg-white/5 hover:text-white"
+                    className="rounded-md px-2 py-1 font-mono text-[10px] text-paper-200/75 transition hover:bg-ink-800 hover:text-paper-50"
                   >
                     {bccExpanded
                       ? "Show less"
@@ -1469,14 +1606,14 @@ export default function GenerateEmailView({
                   <span
                     key={email.toLowerCase()}
                     title={email}
-                    className="flex max-w-full items-center gap-1.5 rounded-md border border-[#9E0000]/60 bg-[#4D0000]/50 px-2.5 py-1 font-mono text-xs text-white"
+                    className="recipient-pill flex max-w-full items-center gap-1.5 rounded-md border border-red/30 bg-maroon-800 px-2.5 py-1 font-mono text-xs text-paper-50"
                   >
                     <span className="max-w-56 truncate">{email}</span>
                     <button
                       type="button"
                       aria-label={`Remove ${email} from BCC`}
                       onClick={() => removeManualBccRecipient(email)}
-                      className="shrink-0 text-white/70 transition hover:text-white"
+                      className="shrink-0 text-paper-200 transition hover:text-paper-50"
                     >
                       ×
                     </button>
@@ -1503,7 +1640,7 @@ export default function GenerateEmailView({
                     }}
                     aria-label="Add BCC recipient"
                     placeholder={manualBccRecipients.length ? "Add recipient…" : "Add email address…"}
-                    className="min-w-[140px] flex-1 border-0 bg-transparent px-1 py-1 font-mono text-xs text-white outline-none placeholder:text-paper-200/35"
+                    className="min-w-[140px] flex-1 border-0 bg-transparent px-1 py-1 font-mono text-xs text-paper-50 outline-none placeholder:text-paper-200/35"
                   />
                 )}
                 {autoBccEnabled && !autoMatchedSuppliers.length && !manualBccRecipients.length && (
@@ -1520,30 +1657,75 @@ export default function GenerateEmailView({
               </p>
             </div>
             <label className="sm:col-span-2"><span className={labelClass}>Subject</span><input className={inputClass} value={draft.subject} onChange={(event) => updateDraft("subject", event.target.value)} placeholder="Email subject" /></label>
-            <label className="sm:col-span-2"><span className={labelClass}>Email body — editable before sending</span><textarea className={`${inputClass} min-h-[340px] resize-y font-mono text-xs leading-relaxed`} value={draft.body} onChange={(event) => updateDraft("body", event.target.value)} placeholder="Choose a format preset to populate the draft." /></label>
           </div>
+          <label key={draft.format} className="composer-body mt-4 flex flex-col">
+            <span className={labelClass}>Email body — editable before sending</span>
+            <span className="composer-autosize composer-body-input" data-value={`${draft.body} `}>
+              <textarea rows={1} className={`${inputClass} email-preview font-sans text-sm leading-relaxed`} value={draft.body} onChange={(event) => updateDraft("body", event.target.value)} placeholder="Choose a format preset to populate the draft." />
+            </span>
+          </label>
+          {draft.format === "custom" && (
+            <div className="composer-custom-template mt-5 border-t border-ink-700/80 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-mono text-xs font-semibold uppercase tracking-wide text-paper-50">Custom template source</h2>
+                  <p className="mt-1 font-sans text-xs text-paper-200/60">Edit the saved layout. Supported tags are replaced in the live preview.</p>
+                </div>
+                <button type="button" className={secondaryButton} onClick={saveCustomFormat}>Save Custom Format</button>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {["{ITEM_NAME}", "{MANUFACTURER}", "{MODEL}", "{QTY}", "{DELIVERY_ADDRESS}"].map((tag) => (
+                  <button key={tag} type="button" className="rounded-md border border-ink-700 bg-ink-950/60 px-2 py-1.5 font-mono text-[9px] text-teal transition hover:border-teal/50" onClick={() => insertCustomTag(tag)}>
+                    + {tag}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                ref={customTemplateRef}
+                className={`${inputClass} mt-3 min-h-48 resize-y font-mono text-xs leading-relaxed`}
+                value={customTemplate}
+                onChange={(event) => updateCustomTemplate(event.target.value)}
+                aria-label="Custom email template"
+              />
+            </div>
+          )}
         </section>
 
-      </div>
-
-      <div className="sticky bottom-3 z-20 rounded-2xl border border-ink-700/90 bg-ink-950/95 p-3 shadow-2xl backdrop-blur-xl sm:p-4">
-        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-          <button type="button" className={secondaryButton} onClick={regenerateEmail}>Regenerate Email</button>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" className="inline-flex items-center justify-center rounded-lg bg-[#9E0000] px-4 py-2.5 font-mono text-[10px] font-bold uppercase tracking-wide text-white transition hover:bg-[#b20a0a] disabled:opacity-50" onClick={() => void saveDraft()} disabled={saving}>{saving ? "SAVING…" : "Save Draft"}</button>
+      <div className="mt-2 rounded-2xl border border-ink-700/90 bg-ink-950/95 p-3 shadow-2xl backdrop-blur-xl sm:p-4">
+        {!attachmentsOpen && (
+          <div className="composer-attachments-summary mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700 px-3 py-2">
+            <span className="font-mono text-xs text-paper-200">Attachments · {attachmentSummary}</span>
+            <button
+              ref={restoreAttachmentsRef}
+              type="button"
+              className={secondaryButton}
+              aria-expanded={attachmentsOpen}
+              aria-controls={attachmentsId}
+              onClick={() => {
+                restoreAttachmentsFocus.current = true;
+                setAttachmentsOpen(true);
+              }}
+            >
+              Show Attachments Card
+            </button>
+          </div>
+        )}
+          <div className="composer-actions-buttons flex flex-wrap gap-2">
+            <button type="button" className="inline-flex items-center justify-center rounded-lg bg-maroon px-4 py-2.5 font-mono text-[10px] font-bold uppercase tracking-wide text-white transition disabled:opacity-50" onClick={() => void saveDraft()} disabled={saving}>{saving ? "SAVING…" : "Save Draft"}</button>
             <button type="button" className={secondaryButton} onClick={() => void copyEmail()}>Copy Email Text</button>
-            <button type="button" className={secondaryButton} onClick={downloadDraft}>Download Draft (.txt)</button>
             <button type="button" className="inline-flex items-center justify-center rounded-lg border border-teal/40 px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-wide text-teal transition hover:bg-teal/10" onClick={openInEmail}>Open in Email (Outlook)</button>
+            <button type="button" className={secondaryButton} onClick={regenerateEmail}>Regenerate Email</button>
+            <button type="button" className={secondaryButton} onClick={downloadDraft}>Download Draft (.txt)</button>
             <button type="button" className={secondaryButton} disabled={!hasSelectedAttachments || packaging || saving} onClick={() => void downloadAttachments()}>
               {packaging ? "PACKAGING…" : "Download Selected Attachments (.zip)"}
             </button>
           </div>
-        </div>
         <p className="mt-2 font-mono text-[9px] text-paper-200/45">
           {job
             ? "Email text is sanitized before copy, download, and launch. Attachments are stored with this JobList run and are never sent automatically."
             : "Email text is sanitized before copy, download, and launch. Physical attachments must be added from the downloaded package."}
         </p>
+      </div>
       </div>
     </div>
   );
@@ -1552,7 +1734,7 @@ export default function GenerateEmailView({
 function CardHeading({ number, title }: { number: string; title: string }) {
   return (
     <div className="flex items-start gap-3">
-      <span className="rounded-md border border-red/30 bg-red/5 px-2 py-1 font-mono text-[9px] font-semibold tracking-widest text-red">{number}</span>
+      <span className="functional-accent rounded-md border border-red/30 bg-red/5 px-2 py-1 font-mono text-[9px] font-semibold tracking-widest text-red">{number}</span>
       <h2 className="pt-0.5 font-mono text-sm font-semibold uppercase tracking-wide text-paper-50">{title}</h2>
     </div>
   );
